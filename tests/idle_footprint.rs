@@ -6,7 +6,13 @@
 //! pass, so a noisy CI runner never fails the build over a timing threshold.
 //! Compare the printed figures when adding background work instead. Two
 //! configurations are measured: a minimal one and one with every local
-//! feature (cluster, mDNS, CDC backfill, routes, quotas, HMAC forge) on.
+//! feature (cluster, mDNS, CDC backfill, routes, quotas, HMAC forge) on. The
+//! full config deliberately has no seed: pointing a seed at this node's own
+//! peer port makes the heartbeat open an mTLS connection to itself every tick,
+//! which is not an idle deployment. Run `scripts/idle-report.ps1` for a longer
+//! 60-second window without slowing the pre-push gate. Set
+//! `CACHETTE_IDLE_TRACE=1` to print one sample per second; the summary always
+//! reports average, peak and a 3-second moving average.
 //!
 //! Sampling is per-OS and dependency-free:
 //!   * Windows: `GetProcessTimes` + `GetProcessMemoryInfo` (kernel32/psapi).
@@ -342,7 +348,6 @@ fn write_full_config(dir: &TestDir) -> PathBuf {
          [[quota]]\nscope = \"namespace\"\ntarget = \"*\"\nlimit = \"1GiB\"\n\n\
          [cluster]\nenabled = true\nmdns = true\nlisten = \"127.0.0.1:{port}\"\n\
          advertise_addr = \"127.0.0.1:{port}\"\nnode_id = \"idle-test\"\n\
-         seeds = [\"127.0.0.1:{port}\"]\nheartbeat_interval_seconds = 1\n\
          peer_timeout_seconds = 5\n",
         data = data.display(),
         other = other.display(),
@@ -352,35 +357,83 @@ fn write_full_config(dir: &TestDir) -> PathBuf {
     path
 }
 
-/// Report idle CPU and RSS for one configuration. No assertions: this is a
-/// measurement for humans, not a CI gate.
+/// Report idle CPU and RSS for one configuration. Samples once a second so
+/// the summary has an average, a peak and a 3-second moving average; the
+/// per-second trace is opt-in via `CACHETTE_IDLE_TRACE`. No assertions: this is
+/// a measurement for humans, not a CI gate.
 fn report_idle(config: &Path, label: &str) {
     let server = start(config);
     let probe = probe::Probe::new(&server.0);
 
     std::thread::sleep(SETTLE);
-    let before = probe.sample();
-    let started = Instant::now();
-    std::thread::sleep(window());
-    let elapsed = started.elapsed();
-    let after = probe.sample();
-
+    let Some(before) = probe.sample() else {
+        println!("[{label}] sampler unavailable on this platform");
+        return;
+    };
+    let trace = std::env::var_os("CACHETTE_IDLE_TRACE").is_some();
     let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
-    match (before, after) {
-        (Some(before), Some(after)) => {
-            let cpu = after.cpu.saturating_sub(before.cpu);
-            let fraction = cpu.as_secs_f64() / elapsed.as_secs_f64();
+    let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+
+    let started = Instant::now();
+    let window = window();
+    let mut samples: Vec<Footprint> = Vec::new();
+    let mut deltas: Vec<Duration> = Vec::new();
+    let mut previous = before.cpu;
+    while started.elapsed() < window {
+        std::thread::sleep(Duration::from_secs(1));
+        let Some(sample) = probe.sample() else {
+            continue;
+        };
+        let delta = sample.cpu.saturating_sub(previous);
+        previous = sample.cpu;
+        deltas.push(delta);
+        if trace {
+            let count = deltas.len().min(3) as u32;
+            let moving: Duration = deltas.iter().rev().take(3).sum::<Duration>() / count;
             println!(
-                "[{label}] idle {:.1}s: cpu {} ms ({:.3}% of one core), rss {:.1} MiB (start {:.1} MiB)",
-                elapsed.as_secs_f64(),
-                cpu.as_millis(),
-                fraction * 100.0,
-                mib(after.rss),
-                mib(before.rss),
+                "[{label}]   {:>3}s: cpu {:.1} ms, rss {:.1} MiB, 3s mavg {:.1} ms",
+                started.elapsed().as_secs(),
+                ms(delta),
+                mib(sample.rss),
+                ms(moving),
             );
         }
-        _ => println!("[{label}] sampler unavailable on this platform"),
+        samples.push(sample);
     }
+    if samples.is_empty() {
+        println!("[{label}] no samples collected");
+        return;
+    }
+    let elapsed = started.elapsed();
+    let total: Duration = samples
+        .last()
+        .expect("samples")
+        .cpu
+        .saturating_sub(before.cpu);
+    let avg_ms = ms(total) / samples.len() as f64;
+    let peak_ms = deltas.iter().copied().map(ms).fold(0.0, f64::max);
+    let moving_peak = (0..deltas.len())
+        .map(|end| {
+            let from = end.saturating_sub(2);
+            let count = (end - from + 1) as u32;
+            ms(deltas[from..=end].iter().copied().sum::<Duration>() / count)
+        })
+        .fold(0.0, f64::max);
+    let rss: Vec<u64> = samples.iter().map(|sample| sample.rss).collect();
+    let rss_avg = rss.iter().sum::<u64>() / rss.len() as u64;
+    let rss_peak = rss.iter().copied().max().expect("samples");
+    let rss_min = rss.iter().copied().min().expect("samples");
+    println!(
+        "[{label}] idle {:.1}s: cpu avg {:.1} ms/s ({:.3}% of one core), peak {:.1} ms/s, 3s mavg peak {:.1} ms/s; rss avg {:.1} / peak {:.1} / min {:.1} MiB",
+        elapsed.as_secs_f64(),
+        avg_ms,
+        avg_ms / 1000.0,
+        peak_ms,
+        moving_peak,
+        mib(rss_avg),
+        mib(rss_peak),
+        mib(rss_min),
+    );
 }
 
 #[test]
