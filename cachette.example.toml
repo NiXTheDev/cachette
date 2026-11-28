@@ -71,6 +71,7 @@ path = "/var/lib/cachette" # local root (also the mount point for mounted SMB/NF
 # account = "cachetteaccount" # Azure storage account (env AZURE_STORAGE_ACCOUNT wins)
 # container = "cachette" # Azure blob container
 # private_key_file = "/etc/cachette/id_sftp" # SSH key for type = "sftp" (agent/key auth only)
+# known_hosts_file = "/etc/cachette/sftp_known_hosts" # pin the SFTP host key; native client trusts any key without it
 
 [[quota]]
 scope = "namespace" # namespace | instance
