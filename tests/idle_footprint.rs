@@ -327,7 +327,7 @@ fn window() -> Duration {
 }
 
 /// A config with every local feature on: two instances and a route, a quota,
-/// CDC backfill, an HMAC forge in merge mode, and mDNS clustering with a seed.
+/// CDC backfill, an HMAC forge in merge mode, and mDNS clustering.
 fn write_full_config(dir: &TestDir) -> PathBuf {
     let data = dir.path().join("data");
     let other = dir.path().join("named");
@@ -437,7 +437,7 @@ fn report_idle(config: &Path, label: &str) {
 }
 
 #[test]
-fn idle_footprint_stays_within_budget() {
+fn idle_footprint_minimal() {
     let dir = TestDir::new();
     let config = write_config(&dir);
     report_idle(&config, "minimal");

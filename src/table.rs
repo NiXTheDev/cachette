@@ -233,18 +233,59 @@ pub fn terminal_width() -> usize {
         .max(60)
 }
 
+/// Terminal columns occupied by one char. CJK/fullwidth glyphs and emoji take
+/// two, combining marks none. A compact range table avoids a width dependency
+/// for node names, which are almost always ASCII.
+fn char_width(c: char) -> usize {
+    let u = c as u32;
+    if (0x0300..=0x036F).contains(&u)
+        || (0x1AB0..=0x1AFF).contains(&u)
+        || (0x1DC0..=0x1DFF).contains(&u)
+        || (0x20D0..=0x20FF).contains(&u)
+        || (0xFE20..=0xFE2F).contains(&u)
+    {
+        return 0;
+    }
+    if (0x1100..=0x115F).contains(&u)
+        || (0x2329..=0x232A).contains(&u)
+        || ((0x2E80..=0xA4CF).contains(&u) && u != 0x303F)
+        || (0xAC00..=0xD7A3).contains(&u)
+        || (0xF900..=0xFAFF).contains(&u)
+        || (0xFE10..=0xFE19).contains(&u)
+        || (0xFE30..=0xFE6F).contains(&u)
+        || (0xFF00..=0xFF60).contains(&u)
+        || (0xFFE0..=0xFFE6).contains(&u)
+        || (0x1F300..=0x1FAFF).contains(&u)
+        || (0x20000..=0x3FFFD).contains(&u)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
 /// Keep every row on one line: truncate with an ellipsis rather than wrapping
 /// a long node name or fingerprint into a second row.
 fn fit_cell(text: &str, width: usize) -> String {
     let width = width.max(1);
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= width {
+    if display_width(text) <= width {
         return text.to_owned();
     }
-    if width == 1 {
-        return String::from("…");
+    let limit = width - 1;
+    let mut fitted = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = char_width(c);
+        if used + w > limit {
+            break;
+        }
+        fitted.push(c);
+        used += w;
     }
-    let mut fitted: String = chars.into_iter().take(width - 1).collect();
     fitted.push('…');
     fitted
 }
@@ -293,12 +334,12 @@ pub fn print_table(mut table: Table, opts: &Options) {
     let mut widths: Vec<usize> = table
         .headers
         .iter()
-        .map(|header| header.chars().count())
+        .map(|header| display_width(header))
         .collect();
     for row in &table.rows {
         for (index, cell) in row.cells.iter().enumerate() {
             if let Some(width) = widths.get_mut(index) {
-                *width = (*width).max(cell.text.chars().count());
+                *width = (*width).max(display_width(&cell.text));
             }
         }
     }
@@ -379,7 +420,9 @@ pub fn print_table(mut table: Table, opts: &Options) {
         println!("{}", render_line(&parts));
     };
 
-    println!("{}", border("╭", "┬", "╮"));
+    // duf draws one undivided line above the title; column tees start only at
+    // the divider below it.
+    println!("╭{}╮", "─".repeat(line_width(&widths) - 2));
     // The title cell is wrapped by `│ ` and ` │`, four chars narrower.
     let title_width = line_width(&widths).saturating_sub(4);
     let title: String = table.title.chars().take(title_width).collect();
@@ -424,6 +467,13 @@ mod tests {
             vec![(1, true), (0, false)]
         );
         assert!(parse_sort(Some("bogus"), &ids).is_empty());
+    }
+
+    #[test]
+    fn wide_characters_count_as_two_columns() {
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("节点"), 4);
+        assert_eq!(display_width("a\u{0301}"), 1);
     }
 
     #[test]

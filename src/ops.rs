@@ -33,11 +33,11 @@ use crate::cli::{
     Scope, StateCommand, TokenCommand,
 };
 use crate::config::{Config, split_host_port};
-use crate::duf::{self, Cell, Row, SortKey, Table};
 use crate::identity::Identity;
 use crate::storage::StorageBackend;
 use crate::storage::eviction::{Capacity, Reaper};
 use crate::storage::fs::{EntryHealth, FsStorage};
+use crate::table::{self, Cell, Row, SortKey, Table};
 
 /// Lock file name inside the data directory.
 const LOCK_FILE: &str = ".cachette.lock";
@@ -710,9 +710,9 @@ async fn cluster_command(action: &ClusterCommand, config: &Config) -> Result<i32
     match action {
         ClusterCommand::Status { sort, theme } => match fetch_cluster(config).await {
             Ok(body) => {
-                print_duf_status(
+                print_status_table(
                     &body,
-                    &duf::Options {
+                    &table::Options {
                         theme: theme.clone(),
                         sort: sort.clone(),
                     },
@@ -795,7 +795,7 @@ fn share_percent(part: u64, whole: u64) -> f64 {
     }
 }
 
-fn print_duf_status(body: &str, opts: &duf::Options) {
+fn print_status_table(body: &str, opts: &table::Options) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         println!("{body}");
         return;
@@ -805,7 +805,7 @@ fn print_duf_status(body: &str, opts: &duf::Options) {
     // 33 chars of fixed peer columns + 22 of borders/separators + 9 around
     // the bar. This keeps the table inside COLUMNS while showing as much of
     // the fingerprint as fits (16..32) and a readable bar (10..20 cells).
-    let width = duf::terminal_width();
+    let width = table::terminal_width();
     let id_chars = width.saturating_sub(76).clamp(16, 32);
     let bar_width = width.saturating_sub(64 + id_chars).clamp(10, 20);
 
@@ -852,10 +852,10 @@ fn print_duf_status(body: &str, opts: &duf::Options) {
                 Cell::plain(source.to_owned()),
                 Cell::plain(human_bytes(total)),
                 Cell::plain(used_text),
-                Cell::colored(human_bytes(avail), duf::Theme::avail_color(avail)),
+                Cell::colored(human_bytes(avail), table::Theme::avail_color(avail)),
                 Cell::colored(
-                    duf::usage_bar(use_percent, bar_width),
-                    duf::Theme::usage_color(use_percent),
+                    table::usage_bar(use_percent, bar_width),
+                    table::Theme::usage_color(use_percent),
                 ),
             ],
             vec![
@@ -869,7 +869,7 @@ fn print_duf_status(body: &str, opts: &duf::Options) {
             ],
         ));
     }
-    duf::print_table(
+    table::print_table(
         Table {
             title: format!("{} cluster peers", peer_rows.len()),
             headers: vec!["NODE", "ID", "TYPE", "SIZE", "USED", "AVAIL", "USE%"]
@@ -907,7 +907,10 @@ fn print_duf_status(body: &str, opts: &duf::Options) {
                 Cell::plain(human_bytes(logical)),
                 Cell::plain(human_bytes(unique)),
                 Cell::plain(human_bytes(saved)),
-                Cell::colored(duf::usage_bar(dedup_percent, bar_width), duf::Color::Green),
+                Cell::colored(
+                    table::usage_bar(dedup_percent, bar_width),
+                    table::Color::Green,
+                ),
             ],
             vec![
                 SortKey::Text(name.to_ascii_lowercase()),
@@ -919,7 +922,7 @@ fn print_duf_status(body: &str, opts: &duf::Options) {
             ],
         ));
     }
-    duf::print_table(
+    table::print_table(
         Table {
             title: format!("{} storage instances", storage_rows.len()),
             headers: vec!["INSTANCE", "USED", "LOGICAL", "UNIQUE", "SAVED", "DEDUP%"]

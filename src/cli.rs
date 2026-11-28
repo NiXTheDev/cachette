@@ -170,6 +170,8 @@ pub enum StateCommand {
         force: bool,
     },
     /// Convert the legacy hashed payload layout to the v1.3 hierarchy.
+    /// Hidden until the conversion lands in 1.4.0.
+    #[command(hide = true)]
     Layout {
         #[arg(long = "confirm", value_name = "action")]
         confirm: Option<String>,

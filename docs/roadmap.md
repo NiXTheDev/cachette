@@ -23,4 +23,5 @@ Ideas postponed out of the current scope, recorded so they don't get lost. Nothi
 
 - **Multi-arch digest-stitch publisher** - prototype-validated against hangar (2026-10-22); the full recipe, adoption shapes (release-only vs full), and implementation gotchas are written up in `docs/image-stitching.md`. Adopt when arm64-in-QEMU compile cost after builder-base bumps outweighs the atomicity of the current single-invocation `buildx --push`.
 - **Zig toolchain bump** (0.14.1 -> 0.17.1) - landed on the v1.2 branch (PR #13) instead of a separate release-branch PR, as its own commit next to the rust 1.100 bump; the cargo-zigbuild contract is re-checked empirically by the release legs and the docker leg.
+- **Distro packaging** - publish cachette packages (apt/.deb and AUR) from the release artifacts. Not started; no design yet.
 - *(extend this list as postponed ideas accumulate)*

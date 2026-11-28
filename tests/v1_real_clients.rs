@@ -56,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachette::auth::{AuthPolicy, jwt, urls};
 use cachette::config::AuthMode;
@@ -870,19 +870,31 @@ fn ensure_node_deps(fixtures: &Path) -> Result<(), String> {
             "`npm` not found and tests/fixtures/node_modules is absent; run `npm ci` in tests/fixtures",
         ));
     };
-    let output = Command::new(&npm)
-        .args(["ci", "--no-audit", "--no-fund"])
-        .current_dir(fixtures)
-        .output()
-        .map_err(|e| format!("spawn `npm ci`: {e}"))?;
-    if output.status.success() && marker.is_file() {
-        return Ok(());
+    // A transient registry error (ECONNRESET/ETIMEDOUT) is common on shared
+    // CI runners and would fail an otherwise good PR. `npm ci` recreates
+    // node_modules from scratch, so a bounded retry is safe.
+    let mut last = String::new();
+    for attempt in 1..=3 {
+        let output = Command::new(&npm)
+            .args(["ci", "--no-audit", "--no-fund"])
+            .current_dir(fixtures)
+            .output()
+            .map_err(|e| format!("spawn `npm ci`: {e}"))?;
+        if output.status.success() && marker.is_file() {
+            return Ok(());
+        }
+        last = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_secs(2 * attempt));
+        }
     }
     Err(format!(
-        "`npm ci` failed in {}:\n{}\n{}",
-        fixtures.display(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        "`npm ci` failed after 3 attempts in {}:\n{last}",
+        fixtures.display()
     ))
 }
 
