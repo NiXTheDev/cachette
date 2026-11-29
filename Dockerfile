@@ -60,7 +60,7 @@
 #   (EXPOSE directives were dropped on purpose: publish host mappings per
 #   deployment instead.)
 #   docker run --rm cachette:local            -> cachette --config /config/cachette.toml
-#   docker run --rm cachette:local --version  -> cachette 1.1.0   (replaces CMD)
+#   docker run --rm cachette:local --version  -> cachette 1.3.0   (replaces CMD)
 #
 # The baked /config/cachette.toml is the repo's cachette.example.toml - a
 # DEMO default (secret = CHANGE_ME_*). Real deployments must override

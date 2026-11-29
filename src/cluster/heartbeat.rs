@@ -182,6 +182,21 @@ async fn run(config: HeartbeatConfig, notify: Arc<tokio::sync::Notify>) {
                 quota.forget(node);
             }
         }
+        // Record this node's own votes and per-instance usage as well. The
+        // outbound sender skips self, so without this the local node's budget
+        // and consensus never include its own contribution.
+        {
+            let votes = config
+                .quotas
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .votes();
+            config
+                .quota_state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .observe(id, votes, local_usage(&config));
+        }
         if let (Some(client), Some((used, total))) = (&client, stats) {
             send_all(client, &config, now, used, total).await;
         }
@@ -225,6 +240,25 @@ fn warn_throttled<E: std::fmt::Display>(last: &mut Option<Instant>, message: &st
     }
 }
 
+/// Accounted bytes of every configured instance, reported under the public
+/// `*` namespace. Used both for the outbound heartbeat and for the local
+/// node's own entry in the quota state.
+fn local_usage(config: &HeartbeatConfig) -> Vec<UsageReport> {
+    let registry = config
+        .instances
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    registry
+        .names()
+        .into_iter()
+        .filter_map(|name| {
+            registry
+                .get(&name)
+                .map(|backend| (name, String::from("*"), backend.used_bytes_sync()))
+        })
+        .collect()
+}
+
 /// POST one heartbeat to every peer with a dial address, skipping this node's
 /// own record.
 async fn send_all(
@@ -237,21 +271,7 @@ async fn send_all(
     // v1.3: quota votes and every instance's usage piggyback on the heartbeat.
     // One report per instance, under the public "*" namespace: peers sum them
     // for soft admission with a staleness margin.
-    let usage: Vec<UsageReport> = {
-        let registry = config
-            .instances
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry
-            .names()
-            .into_iter()
-            .filter_map(|name| {
-                registry
-                    .get(&name)
-                    .map(|backend| (name, String::from("*"), backend.used_bytes_sync()))
-            })
-            .collect()
-    };
+    let usage: Vec<UsageReport> = local_usage(config);
     let quota_rules: Vec<RuleVote> = config
         .quotas
         .read()

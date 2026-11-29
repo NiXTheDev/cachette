@@ -268,7 +268,9 @@ pub fn runtime_quotas(config: &Config) -> Result<Quotas, ConfigError> {
 
 /// Pure loader core: TOML text + env pairs in, resolved `Config` out.
 /// Injecting env pairs (instead of reading the process environment) keeps
-/// the unit tests race-free.
+/// the unit tests race-free. This deliberately does **not** read `*_file`
+/// secrets; only [`load`] does that, so callers using this function directly
+/// (tests, tooling) must not use the result to serve requests.
 pub(crate) fn from_sources(
     file: Option<&str>,
     env: &[(&str, &str)],

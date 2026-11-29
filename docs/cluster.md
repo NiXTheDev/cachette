@@ -82,7 +82,7 @@ On a typical VPS there is no usable multicast interface, so no mDNS events arriv
 
 Placement answers "which healthy node should own this reservation?". Candidates are filtered to those that can admit the write, ranked by fill percentage, and ties are broken by `cluster.tiebreak` (`random`, `roundrobin`, or `progressive`). The capacity model is:
 
-- `total = cache.max_size` when set, otherwise the disk total of `storage.fs.path`.
+- `total = server.max_size` when set, otherwise the disk total of `storage.fs.path`.
 - `used` = accounted bytes.
 - `free = total - used`.
 - Admission passes when `free >= blob_size` (size known) or `free >= min_free` (size unknown, e.g. a v1 reservation that omits the size).

@@ -27,7 +27,7 @@ A small, self-contained GitHub Actions **cache server**: one static binary that 
 - **Multiple storage instances.** `[[storage.instances]]` declares named roots; `[storage.routes]` maps namespaces by exact match, longest glob, `*` and then `default`. Routes and `[[quota]]` rules reload on SIGHUP; the instance set is boot-only. One server owns one control database; instances are isolated by namespace and accounting keys.
 - **Backend capabilities.** `StorageBackend::capabilities()` drives validation instead of switching on `type`. CDC stays on `fs`/mount instances; remote whole-blob stores use a sparse local read-through cache. S3 and Azure sign requests in-process, copyparty speaks native up2k, and SFTP can pin its host key with `known_hosts_file`. HTTPS endpoints require an explicit `ca_pem`.
 - **Per-forge auth.** `[auth.forge."<label>"]` carries HMAC, runtime-token and OIDC settings together, so `auth.mode = "merge"` stays valid next to the tenant-yielding planes. Legacy auth tables keep working with a boot-time deprecation warning.
-- **Cluster quota consensus.** Quota rules and per-namespace usage ride on heartbeats; local rules win, otherwise a plurality vote per target supplies the fallback (at least two agreeing peers). This is rule consensus, not an enforced shared budget.
+- **Cluster quota consensus.** Quota rules and per-instance usage ride on heartbeats; local rules win, otherwise a plurality vote per target supplies the fallback (at least two agreeing peers). An instance-scoped rule with consensus becomes a soft cluster budget: summed peer usage, with a freshness window and growth margin, clamps the window a tenant sees and can refuse owner-side reserves. Local namespace quotas stay authoritative; gossip lag can still allow a small overshoot.
 - **Offline migration.** `doctor --migrate-config` plans or writes a v1.3 config and `doctor --migrate` moves state with verified BLAKE3 snapshots. `state restore/retag/delete-source` are separate explicit commands with typed confirmations. A legacy config still boots unchanged.
 - **Rich cluster status.** `cachette cluster status` renders duf-style tables for peers and per-instance usage with themes (`--theme`), multi-column sort (`--sort`) and per-instance dedup figures.
 
@@ -106,54 +106,26 @@ Compact view; [docs/configuration.md](docs/configuration.md) has the full refere
 | Section | Key | Value | Default |
 |---|---|---|---|
 | `server` | `listen` | `host:port` (IPv6 as `[::1]:8080`) | `0.0.0.0:8080` |
+| `server` | `data_path` | DB/identity directory, or a `.db` file | config file's parent |
 | `server` | `external_url` | absolute URL advertised to clients | derived from `listen` as `http://<host>:<port>` (wildcard host becomes loopback) |
-| `server` | `tls_cert` | PEM certificate path (with `tls_key`) | unset (listener is plain HTTP) |
-| `server` | `tls_key` | PEM private-key path (with `tls_cert`) | unset |
-| `storage` | `backend` | `fs` | `fs` |
-| `storage.fs` | `path` | blob root directory | `/var/lib/cachette` |
-| `storage.fs` | `min_free` | fraction (`0.2`), percent (`"20%"`), or bytesize (`"2GiB"`/`"2GB"`, 1024-based) | `0.2` |
-| `storage.cdc` | `enabled` | boolean | `false` |
-| `storage.cdc` | `avg_chunk_bytes` | target average chunk size, capped `[32768, 1048576]` | `131072` |
-| `storage.cdc` | `backfill` | converge existing whole-blob entries when enabled | `true` |
-| `storage.cdc` | `backfill_delay_ms` | pause between conversions, must be `> 0` | `100` |
-| `storage.namespaces` | `"<forge>\|<tenant>"` | mapped namespace name (boot-only) | `{}` |
-| `storage.quotas` | `default` + rule keys | bytesizes; exact or tenant-side wildcard (boot-only) | unset (unlimited) |
-| `cache` | `max_size` | bytes, `0` = unlimited | `0` |
-| `cache` | `eviction` | `lru`, `oldest`, `none` | `lru` |
-| `cache` | `key_case` | `lower`, `preserve` | `preserve` |
-| `cache` | `reservation_ttl_seconds` | seconds, must be `> 0` | `3600` |
+| `server` | `max_size`, `eviction`, `key_case` | capacity ceiling, `lru`/`oldest`/`none`, `lower`/`preserve` | `0`, `lru`, `preserve` |
+| `server` | `reservation_ttl_seconds`, `max_chunk_bytes`, `drain_grace_seconds` | seconds / bytes / seconds | `3600`, `67108864`, `30` |
+| `server` | `tls_cert`, `tls_key` | PEM paths, set together | unset (listener is plain HTTP) |
+| `storage.fs` | `path`, `min_free` | blob root; fraction, percent or bytesize | `/var/lib/cachette`, `0.2` |
+| `storage.cdc` | `enabled`, `avg_chunk_bytes`, `backfill`, `backfill_delay_ms` | CDC on/off, target size, convergence, pace | `false`, `131072`, `true`, `100` |
+| `storage.routes` | namespace pattern -> instance | exact, longest glob, `*`, then default | `{}` |
+| `storage.instances` | `name`, `type`, `path` (plus backend fields) | repeated instance table | one `default` `fs` instance |
+| `quota` | `scope`, `target`, `limit` | repeated rule: `namespace`/`instance`, glob, bytesize | unset |
 | `auth` | `mode` | `hmac`, `bearer`, `merge` | `merge` |
-| `auth` | `secret` | 16+ characters, required to serve | unset |
+| `auth` | `secret`, `secret_file` | 16+ character HMAC key, or file path; exclusive | unset |
 | `auth` | `tokens` | list of static bearer tokens | `[]` |
-| `auth` | `hmac_max_age_seconds` | seconds, `0` = disabled | `600` |
-| `auth.oidc` | `enabled` | boolean | `false` |
-| `auth.oidc` | `jwks_refresh_seconds` | periodic JWKS prefetch interval, `> 0` | `1800` |
-| `auth.oidc` | `jwks_max_keys` | server-wide cached-key cap | `32` |
-| `auth.oidc` | `jwks_ca_pem` | default JWKS trust roots (PEM path) | unset |
-| `auth.oidc."<issuer>"` | `audiences` | list of accepted `aud` values (any overlap) | required |
-| `auth.oidc."<issuer>"` | `jwks_url` | JWKS endpoint | `{issuer}/.well-known/jwks.json` |
-| `auth.oidc."<issuer>"` | `require` | map of claim to required value(s) | `{}` |
-| `auth.oidc."<issuer>"` | `leeway_seconds` | clock skew tolerated on `exp`/`nbf` | `30` |
-| `auth.oidc."<issuer>"` | `ca_pem` | trust roots for this issuer (overrides the default) | unset |
-| `auth.runtime."<forge>"` | `enabled`, `secret` | forge HS256 token plane (secret is a PEM/file path, boot-only) | disabled |
-| `auth.runtime."<forge>"` | `tenant_claim` | claim path whose value is the tenant | `oidc_extra.repository` |
-| `auth.runtime."<forge>"` | `scopes`, `require`, `leeway_seconds` | scope allow-list, claim pins, clock skew | `[]`, `{}`, `30` |
-| `v1` | `signed_url_ttl_seconds` | seconds (governs v1 and v2 capability URLs) | `900` |
-| `v2` | `jwt_secret` | HS256 secret (falls back to `auth.secret`) | unset |
-| `v2` | `jwt_ttl_seconds` | seconds (governs the Twirp JWT) | `300` |
-| `cluster` | `enabled` | boolean | `false` |
-| `cluster` | `node_id` | string label | unset (uses the identity fingerprint) |
-| `cluster` | `listen` | `host:port` dedicated mTLS peer listener | `0.0.0.0:8081` |
-| `cluster` | `advertise_addr` | `host:port` peers dial | `cluster.listen` |
-| `cluster` | `mdns` | boolean | `true` |
-| `cluster` | `seeds` | list of `host[:port]` | `[]` |
-| `cluster` | `seed_fingerprints` | map of `node_id` to hex fingerprint | `{}` |
-| `cluster` | `tiebreak` | `random`, `roundrobin`, `progressive` | `random` |
-| `cluster` | `cert_path` | identity directory | `<storage.fs.path>/identity` |
-| `cluster` | `heartbeat_interval_seconds` | seconds | `5` |
-| `cluster` | `peer_timeout_seconds` | seconds | `15` |
-| `log` | `level` | `trace`, `debug`, `info`, `warn`, `error` | `info` |
-| `log` | `format` | `text`, `json` | `text` |
+| `auth` | `hmac_max_age_seconds`, `signed_url_ttl_seconds` | seconds (`0` disables staleness) | `600`, `900` |
+| `auth` | `jwt_secret`, `jwt_secret_file`, `jwt_ttl_seconds` | Twirp HS256 key (or file; exclusive) and TTL | falls back to `auth.secret`, `300` |
+| `auth.forge."<label>"` | `hmac_secret`/`hmac_secret_file`, `runtime_secret`, `oidc_*` | all planes for one forge in one block | unset |
+| `cluster` | `enabled`, `node_id`, `listen`, `advertise_addr` | standalone flag, label, mTLS peer listener, dial address | `false`, unset, `0.0.0.0:8081`, `cluster.listen` |
+| `cluster` | `mdns`, `seeds`, `seed_fingerprints`, `tiebreak` | discovery, pins, placement tie-break | `true`, `[]`, `{}`, `random` |
+| `cluster` | `cert_path`, `heartbeat_interval_seconds`, `peer_timeout_seconds` | identity dir, cadence, staleness | `<storage.fs.path>/identity`, `5`, `15` |
+| `log` | `level`, `format`, `file` | `info`, `text`, optional log path | `info`, `text`, unset |
 
 ### Environment overrides
 
