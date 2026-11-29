@@ -206,7 +206,7 @@ is absent, because the authoritative copy is remote.
 
 ## Payload layout
 
-Every instance's local root has the same layout:
+Every instance's local root starts with the hashed layout:
 
 ```text
 <root>/blobs/{id}.blob    finalized whole payload (or a remote read-through cache)
@@ -222,9 +222,24 @@ so quotas and eviction use the SQLite accounting rather than `du`, which only
 reports exclusive bytes for a directory. A remote instance has no meaningful
 `du` for its authoritative bytes.
 
-Nothing is rewritten on upgrade. The tenant-scoped directory layout and the
-`cachette state migrate --layout` conversion are planned as a follow-up; the
-hashed layout above is what v1.3 actually stores.
+`cachette state layout --confirm migrate-layout` converts to the tenant-scoped
+layout, which adds:
+
+```text
+<root>/tenants/<hash>-<label>/blobs/{id}.blob   finalized payload for one tenant
+<root>/tenants/<hash>-<label>/parts/{id}.part   staged payload for one tenant
+```
+
+The directory name is a short hash of the scoped namespace plus a readable
+label; both parts are needed when two labels sanitize to the same string.
+Chunks stay in the global `chunks/` directory so dedup across tenants is
+preserved. The command snapshots every old blob and part as gzip files with a
+BLAKE3 manifest, copies and verifies each payload, then flips the shared
+`meta.payload_layout` marker from `hashed` to `tenant`. The original tree stays
+in the compressed snapshot for rollback; the server must be restarted before it
+uses the new paths, and refuses to boot if the marker says `tenant` while the
+`tenants/` directory is missing. Conversion is idempotent in effect: a second
+run refuses with "already tenant-scoped".
 
 ## State directory
 

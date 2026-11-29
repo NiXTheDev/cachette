@@ -383,6 +383,7 @@ dependencies = [
  "base64",
  "blake3",
  "clap",
+ "flate2",
  "fs2",
  "hmac",
  "mdns-sd",

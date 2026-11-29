@@ -28,7 +28,7 @@ A small, self-contained GitHub Actions **cache server**: one static binary that 
 - **Backend capabilities.** `StorageBackend::capabilities()` drives validation instead of switching on `type`. CDC stays on `fs`/mount instances; remote whole-blob stores use a sparse local read-through cache. S3 and Azure sign requests in-process, copyparty speaks native up2k, and SFTP can pin its host key with `known_hosts_file`. HTTPS endpoints require an explicit `ca_pem`.
 - **Per-forge auth.** `[auth.forge."<label>"]` carries HMAC, runtime-token and OIDC settings together, so `auth.mode = "merge"` stays valid next to the tenant-yielding planes. Legacy auth tables keep working with a boot-time deprecation warning.
 - **Cluster quota consensus.** Quota rules and per-instance usage ride on heartbeats; local rules win, otherwise a plurality vote per target supplies the fallback (at least two agreeing peers). An instance-scoped rule with consensus becomes a soft cluster budget: summed peer usage, with a freshness window and growth margin, clamps the window a tenant sees and can refuse owner-side reserves. Local namespace quotas stay authoritative; gossip lag can still allow a small overshoot.
-- **Offline migration.** `doctor --migrate-config` plans or writes a v1.3 config and `doctor --migrate` moves state with verified BLAKE3 snapshots. `state restore/retag/delete-source` are separate explicit commands with typed confirmations. A legacy config still boots unchanged.
+- **Offline migration.** `doctor --migrate-config` plans or writes a v1.3 config and `doctor --migrate` moves state with verified BLAKE3 snapshots. `state restore/retag/delete-source` are separate explicit commands with typed confirmations. `state layout` converts the hashed payload tree to tenant-scoped blob/part directories with a compressed, BLAKE3-verified snapshot. A legacy config still boots unchanged.
 - **Rich cluster status.** `cachette cluster status` renders duf-style tables for peers and per-instance usage with themes (`--theme`), multi-column sort (`--sort`) and per-instance dedup figures.
 
 ## Quickstart
@@ -169,6 +169,7 @@ Commands:
   cluster peer add/remove/edit
                       Mutate the live peer table through the admin endpoint
   state migrate/restore/retag/delete-source
+  state layout      Convert the hashed payload tree to tenant-scoped directories
                       Offline state migration with typed confirmations
   config example      Print the generated example config (secrets masked)
 

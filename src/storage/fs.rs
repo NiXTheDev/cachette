@@ -39,6 +39,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::fs;
 use std::fs::File;
 use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -50,6 +51,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blake3::Hasher;
+use flate2::{Compression, write::GzEncoder};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
@@ -67,6 +69,55 @@ use super::{
 /// Metadata + accounting schema (B5). The cluster/reservation columns stay
 /// empty until the tasks that populate them (11/18); `complete` doubles as
 /// the reservation marker there, while this task only writes `complete=1`.
+/// `meta` key holding the on-disk payload layout. `hashed` (the default) is
+/// the v1.3 layout with flat `blobs/`/`parts/` directories; `tenant` places
+/// blobs and staged parts under a tenant-scoped directory. Chunks stay global
+/// and content-addressed so dedup across tenants is preserved.
+pub const PAYLOAD_LAYOUT_KEY: &str = "payload_layout";
+
+fn read_payload_layout(conn: &Connection) -> io::Result<bool> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [PAYLOAD_LAYOUT_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    match raw.as_deref() {
+        None | Some("hashed") => Ok(false),
+        Some("tenant") => Ok(true),
+        Some(other) => Err(io::Error::other(format!(
+            "unknown payload layout marker {other:?}; refusing to open"
+        ))),
+    }
+}
+
+/// Tenant directory name: a short content hash plus a readable label. The
+/// hash keeps distinct namespaces apart even when their labels sanitize to
+/// the same string.
+pub fn tenant_dir_name(instance: &str, namespace: &str) -> String {
+    let scoped = scoped_namespace(instance, namespace);
+    let digest = blake3::hash(scoped.as_bytes());
+    let hash: String = digest.to_hex()[..16].to_owned();
+    let label: String = namespace
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let label = if label.is_empty() {
+        String::from("default")
+    } else {
+        label.chars().take(48).collect()
+    };
+    format!("{hash}-{label}")
+}
+
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS entries (
         id                      TEXT PRIMARY KEY,
@@ -200,6 +251,18 @@ pub struct FsStorage {
     /// derivation; named instances are hashed into ids and namespace keys so
     /// two instances sharing a control DB cannot see each other's rows.
     instance: String,
+    /// True when blobs and staged parts live under `tenants/<hash-label>/`.
+    tenant_scoped: bool,
+}
+
+/// Result of `state layout`: a compressed snapshot of the old tree and the
+/// number of payload files copied into tenant directories.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LayoutConversion {
+    /// Sibling directory holding the gzipped old tree plus its BLAKE3 manifest.
+    pub snapshot: PathBuf,
+    pub blobs: usize,
+    pub parts: usize,
 }
 
 /// What one orphan-chunk sweep pass reclaimed (docs/cdc.md §GC).
@@ -253,6 +316,12 @@ impl std::fmt::Debug for FsStorage {
 }
 
 impl FsStorage {
+    /// Owning instance name, for offline ops output.
+    #[must_use]
+    pub fn instance_name(&self) -> &str {
+        &self.instance
+    }
+
     /// Open (creating when missing) the storage at `root`, initialise the
     /// schema, and run boot reconciliation. Blocking (rusqlite + mkdirs):
     /// call during startup or tests, never on the request path. Finalizes
@@ -292,6 +361,7 @@ impl FsStorage {
         let conn =
             Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
         conn.busy_timeout(Duration::from_secs(5)).map_err(sql)?;
+        let tenant_scoped = read_payload_layout(&conn)?;
         Ok(Self {
             root: root.as_ref().to_path_buf(),
             conn: Arc::new(Mutex::new(conn)),
@@ -301,6 +371,7 @@ impl FsStorage {
             namespace: String::new(),
             blob: Arc::new(crate::storage::blob::FsBlobStore),
             instance: String::from("default"),
+            tenant_scoped,
         })
     }
 
@@ -315,6 +386,7 @@ impl FsStorage {
         let conn =
             Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
         conn.busy_timeout(Duration::from_secs(5)).map_err(sql)?;
+        let tenant_scoped = read_payload_layout(&conn)?;
         Ok(Self {
             root: root.as_ref().to_path_buf(),
             conn: Arc::new(Mutex::new(conn)),
@@ -324,6 +396,7 @@ impl FsStorage {
             namespace: String::new(),
             blob,
             instance,
+            tenant_scoped,
         })
     }
 
@@ -382,6 +455,13 @@ impl FsStorage {
         // from backup): verification is unconditional on every boot, and a
         // gap refuses to open rather than serving from a lying schema.
         verify_schema(&conn)?;
+        let tenant_scoped = read_payload_layout(&conn)?;
+        if tenant_scoped && !root.join("tenants").is_dir() {
+            return Err(io::Error::other(
+                "payload layout marker is `tenant` but the tenants directory is missing; \
+                 run `cachette state layout` or restore the snapshot before starting",
+            ));
+        }
         let storage = Self {
             root,
             conn: Arc::new(Mutex::new(conn)),
@@ -391,6 +471,7 @@ impl FsStorage {
             namespace: String::new(),
             blob,
             instance,
+            tenant_scoped,
         };
         storage.reconcile()?;
         Ok(storage)
@@ -412,6 +493,7 @@ impl FsStorage {
             namespace: namespace.to_owned(),
             blob: Arc::clone(&self.blob),
             instance: self.instance.clone(),
+            tenant_scoped: self.tenant_scoped,
         }
     }
 
@@ -944,10 +1026,179 @@ impl FsStorage {
     }
 
     fn blob_path(&self, id: &str) -> PathBuf {
-        self.root.join("blobs").join(format!("{id}.blob"))
+        self.blob_path_for(id, &self.namespace)
     }
+
+    fn blob_path_for(&self, id: &str, namespace: &str) -> PathBuf {
+        if self.tenant_scoped {
+            self.tenant_blob_path(id, namespace)
+        } else {
+            self.root.join("blobs").join(format!("{id}.blob"))
+        }
+    }
+
+    fn tenant_blob_path(&self, id: &str, namespace: &str) -> PathBuf {
+        self.root
+            .join("tenants")
+            .join(tenant_dir_name(&self.instance, namespace))
+            .join("blobs")
+            .join(format!("{id}.blob"))
+    }
+
+    fn tenant_part_path(&self, id: &str, namespace: &str) -> PathBuf {
+        self.root
+            .join("tenants")
+            .join(tenant_dir_name(&self.instance, namespace))
+            .join("parts")
+            .join(format!("{id}.part"))
+    }
+
     fn part_path(&self, id: &str) -> PathBuf {
-        self.root.join("parts").join(format!("{id}.part"))
+        if self.tenant_scoped {
+            self.tenant_part_path(id, &self.namespace)
+        } else {
+            self.root.join("parts").join(format!("{id}.part"))
+        }
+    }
+
+    /// Convert the flat payload tree to tenant-scoped blob/part directories.
+    ///
+    /// Offline only: takes a compressed, BLAKE3-verified snapshot of the old
+    /// tree, copies each payload to its tenant directory, verifies the copies,
+    /// then leaves the marker for `finish_layout_conversion`. Chunks stay
+    /// global. The old tree is left in place inside the snapshot for rollback.
+    pub fn convert_payload_layout(&self) -> io::Result<LayoutConversion> {
+        let conn = lock(&self.conn)?;
+        if read_payload_layout(&conn)? {
+            return Err(io::Error::other("payload layout is already tenant-scoped"));
+        }
+        let tag = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let parent = self.root.parent().unwrap_or_else(|| Path::new("."));
+        let name = self
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("storage");
+        let snapshot = parent.join(format!("{name}.{tag}.layout-snapshot"));
+        fs::create_dir_all(&snapshot)?;
+
+        // Compressed snapshot of every file in the old blob/part trees.
+        let mut manifest = Vec::new();
+        for dir in ["blobs", "parts"] {
+            let source = self.root.join(dir);
+            if !source.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(&source)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let rel = format!("{dir}/{}", entry.file_name().to_string_lossy());
+                let dst = snapshot.join(format!("{rel}.gz"));
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut input = File::open(entry.path())?;
+                let output = File::create(&dst)?;
+                let mut encoder = GzEncoder::new(output, Compression::default());
+                io::copy(&mut input, &mut encoder)?;
+                encoder.finish()?;
+                let hash = crate::storage::digest::hash_file(&dst)?;
+                manifest.push(format!("{hash}  {rel}.gz"));
+            }
+        }
+        manifest.sort();
+        fs::write(snapshot.join(".cachette-snapshot"), manifest.join("\n"))?;
+        // Verify the snapshot by rehashing the compressed files themselves.
+        for line in fs::read_to_string(snapshot.join(".cachette-snapshot"))?.lines() {
+            let Some((hash, rel)) = line.split_once("  ") else {
+                return Err(io::Error::other("corrupt layout snapshot manifest"));
+            };
+            let actual = crate::storage::digest::hash_file(&snapshot.join(rel))?;
+            if actual != hash {
+                return Err(io::Error::other(format!(
+                    "layout snapshot verification failed for {rel}"
+                )));
+            }
+        }
+
+        let rows: Vec<(String, String, bool, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, namespace, complete, layout FROM entries")
+                .map_err(sql)?;
+            let mapped = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(sql)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        let mut blobs = 0;
+        let mut parts = 0;
+        for (id, namespace, complete, layout) in rows {
+            let (from, to) = if complete {
+                if layout != "whole" {
+                    continue;
+                }
+                (
+                    self.root.join("blobs").join(format!("{id}.blob")),
+                    self.tenant_blob_path(&id, &namespace),
+                )
+            } else {
+                (
+                    self.root.join("parts").join(format!("{id}.part")),
+                    self.tenant_part_path(&id, &namespace),
+                )
+            };
+            if !from.is_file() {
+                continue;
+            }
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&from, &to)?;
+            let from_hash = crate::storage::digest::hash_file(&from)?;
+            let to_hash = crate::storage::digest::hash_file(&to)?;
+            if from_hash != to_hash {
+                return Err(io::Error::other(format!(
+                    "layout conversion verification failed for {}",
+                    to.display()
+                )));
+            }
+            if complete {
+                blobs += 1;
+            } else {
+                parts += 1;
+            }
+        }
+        Ok(LayoutConversion {
+            snapshot,
+            blobs,
+            parts,
+        })
+    }
+
+    /// Flip the shared marker after every instance's payload tree has been
+    /// converted and verified. Kept separate so a multi-instance conversion
+    /// cannot leave one root converted and another still hashed.
+    pub fn finish_layout_conversion(&self) -> io::Result<()> {
+        let conn = lock(&self.conn)?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, 'tenant') \
+             ON CONFLICT(key) DO UPDATE SET value = 'tenant'",
+            [PAYLOAD_LAYOUT_KEY],
+        )
+        .map_err(sql)?;
+        Ok(())
     }
 
     /// Path of one at-rest CDC chunk payload (docs/cdc.md storage layout).
@@ -1065,19 +1316,23 @@ impl FsStorage {
     /// scratch. Rowless blob files stay put for the task-11 reaper.
     fn reconcile(&self) -> io::Result<()> {
         let conn = lock(&self.conn)?;
-        let ids: Vec<(String, String)> = {
+        let ids: Vec<(String, String, String)> = {
             let mut stmt = conn
-                .prepare("SELECT id, layout FROM entries")
+                .prepare("SELECT id, layout, namespace FROM entries")
                 .map_err(sql)?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })
                 .map_err(sql)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
         };
         let mut dropped = 0_u64;
-        for (id, layout) in ids {
+        for (id, layout, namespace) in ids {
             // `whole` entries die at boot when their blob file is gone
             // (unchanged v1.0 rule); `chunked` entries when any manifest
             // chunk file is missing, since the row can no longer serve its
@@ -1086,7 +1341,7 @@ impl FsStorage {
             let intact = if layout == "chunked" {
                 self.chunked_entry_intact(&conn, &id)?
             } else if self.blob.local_authoritative() {
-                self.blob_path(&id).exists()
+                self.blob_path_for(&id, &namespace).exists()
             } else {
                 // A remote backend's local blob is only a read-through
                 // cache; absence says nothing about the authoritative copy.
@@ -6702,6 +6957,43 @@ mod storage_fs {
 
     /// v1.3: two instances sharing one control DB must not collide on the
     /// same namespace and key.
+    #[tokio::test]
+    async fn payload_layout_conversion_keeps_entries_readable() {
+        let dir = TestDir::new();
+        let db = dir.path().join("control.db");
+        let storage = FsStorage::open_cdc_with_db(dir.path(), &db, None).expect("open storage");
+        let ns = storage.scoped("ci|owner/repo");
+        ns.put_stream("k", bytes(b"payload")).await.expect("put");
+        ns.finalize("k").await.expect("finalize");
+
+        let converted = storage.convert_payload_layout().expect("convert");
+        assert_eq!(converted.blobs, 1);
+        assert!(converted.snapshot.join(".cachette-snapshot").is_file());
+        let manifest = fs::read_to_string(converted.snapshot.join(".cachette-snapshot"))
+            .expect("snapshot manifest");
+        assert_eq!(
+            manifest
+                .lines()
+                .filter(|line| line.ends_with(".gz"))
+                .count(),
+            1,
+            "old blob is snapshotted compressed"
+        );
+        storage.finish_layout_conversion().expect("flip marker");
+        drop(ns);
+        drop(storage);
+
+        let reopened = FsStorage::open_cdc_with_db(dir.path(), &db, None).expect("reopen");
+        let tenant = tenant_dir_name("default", "ci|owner/repo");
+        let blobs = dir.path().join("tenants").join(tenant).join("blobs");
+        assert_eq!(fs::read_dir(&blobs).expect("tenant blobs").count(), 1);
+        let ns = reopened.scoped("ci|owner/repo");
+        assert_eq!(
+            read_all(ns.get_range("k", 0..7).await.expect("read")).await,
+            b"payload"
+        );
+    }
+
     #[tokio::test]
     async fn named_instances_are_isolated_in_one_control_db() {
         use crate::storage::blob::FsBlobStore;

@@ -6,7 +6,7 @@ All notable changes to cachette are documented here. The format follows [Keep a 
 
 Planned for 1.4, selected from `docs/` and the review notes:
 
-- **Payload layout conversion.** `cachette state layout` writes the tenant-scoped hierarchy with a BLAKE3-verified snapshot and a layout marker. The subcommand stays hidden until then.
+- **Tenant-scoped payload layout.** `cachette state layout --confirm migrate-layout` moves blobs and staged parts into `<root>/tenants/<hash>-<label>/`, keeping chunks global for cross-tenant dedup. It writes a compressed, BLAKE3-verified snapshot of the old tree, verifies each copy, then flips the `meta.payload_layout` marker; a missing `tenants/` directory under that marker refuses boot.
 - **Credential hardening.** Dynamic bearer tokens move out of URLs into a header/body with digest storage, expiry, scope, `last_used_at`, masked `token list` and `token revoke --all`. HMAC gets a bounded replay cache and configurable leeway. Auth secrets already support `_file` paths; 1.4 may add hot JWT rotation.
 - **Peer trust.** TOFU pins persist under `server.data_path` with `cluster trust list|forget`, `cluster.tofu = false`, and readiness that tolerates zero peers while heartbeats gossip each node's cache endpoint URI.
 - **Performance.** SQL-side exact/prefix `find` with an index on `(namespace, key, version, created_at)`, sliding reservation leases, backend retries with pooling and circuit breaking, and byte counters that include streamed and relayed traffic.
