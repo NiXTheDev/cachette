@@ -7,7 +7,7 @@
 //! to serve: `--print-config` succeeds without it (secrets render as `***`).
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -17,15 +17,20 @@ pub(crate) use crate::config::validate::split_host_port;
 
 mod env;
 mod error;
+pub mod example;
 mod min_free;
 mod quotas;
 mod sections;
+mod v13;
 mod validate;
 
 pub use error::ConfigError;
 pub use min_free::MinFree;
+pub(crate) use quotas::glob_matches;
 pub use quotas::{Quotas, QuotasConfig};
 pub use sections::*;
+pub(crate) use v13::normalize;
+pub use v13::{ForgeAuthConfig, QuotaRuleConfig, QuotaScope, StorageInstanceConfig, StorageKind};
 
 /// Name of the config file looked for inside [`default_config_dir`].
 pub const CONFIG_FILE_NAME: &str = "cachette.toml";
@@ -74,6 +79,12 @@ pub struct Config {
     pub v2: V2Config,
     pub cluster: ClusterConfig,
     pub log: LogConfig,
+    /// v1.3 top-level `[[quota]]` rules. Legacy `[storage.quotas]` is copied
+    /// here at load time; runtime still reads the legacy table for now.
+    pub quota: Vec<QuotaRuleConfig>,
+    /// Resolved control-plane database file. Derived once at load time from
+    /// `server.data_path` and the config file location.
+    pub data_path: PathBuf,
 }
 
 impl Config {
@@ -94,10 +105,66 @@ impl Config {
     /// `Config::default`, which bypasses `resolve`).
     #[must_use]
     pub fn cert_path(&self) -> PathBuf {
-        self.cluster
-            .cert_path
-            .clone()
-            .unwrap_or_else(|| self.storage.fs.path.join("identity"))
+        self.cluster.cert_path.clone().unwrap_or_else(|| {
+            if self.data_path.as_os_str().is_empty() {
+                self.storage.fs.path.join("identity")
+            } else {
+                self.state_dir().join("identity")
+            }
+        })
+    }
+
+    /// Directory holding the database and the other control-plane files.
+    #[must_use]
+    pub fn state_dir(&self) -> PathBuf {
+        if self.data_path.as_os_str().is_empty() {
+            self.storage.fs.path.clone()
+        } else {
+            self.data_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_path_buf()
+        }
+    }
+
+    /// Resolve the configured `data_path` against a config file location. A
+    /// final component ending in `.db` is used verbatim; anything else is a
+    /// directory and gets `cachette.db` appended. With no configured path the
+    /// config file's directory is used (or the platform default).
+    #[must_use]
+    pub fn data_path(&self, config_file: Option<&Path>) -> PathBuf {
+        resolve_data_path(self.server.data_path.as_ref(), config_file)
+    }
+
+    /// Recompute the resolved database path after the config file location is
+    /// known (only `load` needs this; `from_sources` has no path).
+    pub(crate) fn set_config_path(&mut self, config_file: &Path) {
+        let old_cert = self.state_dir().join("identity");
+        self.data_path = self.data_path(Some(config_file));
+        // A default cert path derived by `resolve` must follow the state dir;
+        // an operator-supplied `cluster.cert_path` is left alone.
+        if self.cluster.cert_path.as_deref() == Some(old_cert.as_path()) {
+            self.cluster.cert_path = Some(self.state_dir().join("identity"));
+        }
+    }
+}
+
+fn resolve_data_path(raw: Option<&PathBuf>, config_file: Option<&Path>) -> PathBuf {
+    let raw = raw
+        .cloned()
+        .unwrap_or_else(|| match config_file.and_then(Path::parent) {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+            _ => default_config_dir(),
+        });
+    if raw
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.ends_with(".db"))
+    {
+        raw
+    } else {
+        raw.join("cachette.db")
     }
 }
 
@@ -123,12 +190,87 @@ pub fn load(cli_config: Option<PathBuf>) -> Result<Config, ConfigError> {
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
-    from_sources(raw.as_deref(), &env)
+    let mut config = from_sources(raw.as_deref(), &env)?;
+    resolve_secret_files(&mut config, Some(&path))?;
+    config.set_config_path(&path);
+    Ok(config)
+}
+
+/// Fold the `*_file` secret variants into their inline counterparts. Kept
+/// out of `from_sources` so the pure loader stays filesystem-free; `load()`
+/// is the only path that can resolve a relative path against the config file.
+fn resolve_secret_files(
+    config: &mut Config,
+    config_file: Option<&Path>,
+) -> Result<(), ConfigError> {
+    let base = config_file
+        .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let read = |path: &Path| {
+        let full = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base.join(path)
+        };
+        std::fs::read_to_string(&full)
+            .map(|text| text.trim_end_matches(['\r', '\n']).to_owned())
+            .map_err(|err| ConfigError::SecretFile {
+                path: full.display().to_string(),
+                msg: err.to_string(),
+            })
+    };
+    match (config.auth.secret.take(), config.auth.secret_file.take()) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::SecretXor {
+                key: String::from("auth.secret"),
+            });
+        }
+        (Some(secret), None) => config.auth.secret = Some(secret),
+        (None, Some(path)) => config.auth.secret = Some(read(&path)?),
+        (None, None) => {}
+    }
+    match (
+        config.auth.jwt_secret.take(),
+        config.auth.jwt_secret_file.take(),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::SecretXor {
+                key: String::from("auth.jwt_secret"),
+            });
+        }
+        (Some(secret), None) => config.auth.jwt_secret = Some(secret),
+        (None, Some(path)) => config.auth.jwt_secret = Some(read(&path)?),
+        (None, None) => {}
+    }
+    for (forge, block) in &mut config.auth.forge {
+        match (block.hmac_secret.take(), block.hmac_secret_file.take()) {
+            (Some(_), Some(_)) => {
+                return Err(ConfigError::SecretXor {
+                    key: format!("auth.forge.{forge}.hmac_secret"),
+                });
+            }
+            (Some(secret), None) => block.hmac_secret = Some(secret),
+            (None, Some(path)) => block.hmac_secret = Some(read(&path)?),
+            (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Runtime quota rules: the legacy table plus the v1.3 `[[quota]]` rules.
+/// Both forms are validated at load time, so this only merges them.
+pub fn runtime_quotas(config: &Config) -> Result<Quotas, ConfigError> {
+    let mut quotas = config.storage.quotas.parse()?;
+    quotas.apply_v13(&config.quota)?;
+    Ok(quotas)
 }
 
 /// Pure loader core: TOML text + env pairs in, resolved `Config` out.
 /// Injecting env pairs (instead of reading the process environment) keeps
-/// the unit tests race-free.
+/// the unit tests race-free. This deliberately does **not** read `*_file`
+/// secrets; only [`load`] does that, so callers using this function directly
+/// (tests, tooling) must not use the result to serve requests.
 pub(crate) fn from_sources(
     file: Option<&str>,
     env: &[(&str, &str)],
@@ -145,6 +287,7 @@ pub(crate) fn from_sources(
     let object = doc
         .as_object_mut()
         .ok_or_else(|| ConfigError::Toml(String::from("top level must be a table")))?;
+    v13::normalize(object);
     let config = Config {
         server: take(object, "server")?,
         storage: take(object, "storage")?,
@@ -154,6 +297,15 @@ pub(crate) fn from_sources(
         v2: take(object, "v2")?,
         cluster: take(object, "cluster")?,
         log: take(object, "log")?,
+        quota: take(object, "quota")?,
+        data_path: PathBuf::new(),
+    };
+    let mut config = config;
+    // The pure loader has no config file location, so keep the legacy state
+    // location. `load` overrides this once the real config path is known.
+    config.data_path = match &config.server.data_path {
+        Some(raw) => resolve_data_path(Some(raw), None),
+        None => config.storage.fs.path.join("cachette.db"),
     };
     if let Some(key) = object.keys().next() {
         return Err(ConfigError::UnknownKey(key.clone()));
@@ -189,7 +341,9 @@ fn resolve(mut config: Config) -> Config {
         config.cluster.advertise_addr = Some(config.cluster.listen.clone());
     }
     if config.cluster.cert_path.is_none() {
-        config.cluster.cert_path = Some(config.storage.fs.path.join("identity"));
+        // Identity follows the control-plane state directory (v1.3) or the
+        // legacy storage root when no data path was resolved.
+        config.cluster.cert_path = Some(config.cert_path());
     }
     if config.v2.jwt_secret.is_none() {
         config.v2.jwt_secret = config.auth.secret.clone();
@@ -221,6 +375,30 @@ pub fn render_masked(config: &Config) -> Result<String, ConfigError> {
             if let Some(tokens) = auth.get_mut("tokens").and_then(Value::as_array_mut) {
                 for token in tokens {
                     mask_string(token);
+                }
+            }
+            if let Some(jwt_secret) = auth.get_mut("jwt_secret") {
+                mask_string(jwt_secret);
+            }
+            if let Some(forges) = auth.get_mut("forge").and_then(Value::as_object_mut) {
+                for block in forges.values_mut().filter_map(Value::as_object_mut) {
+                    if let Some(secret) = block.get_mut("hmac_secret") {
+                        mask_string(secret);
+                    }
+                }
+            }
+        }
+        if let Some(instances) = object
+            .get_mut("storage")
+            .and_then(Value::as_object_mut)
+            .and_then(|storage| storage.get_mut("instances"))
+            .and_then(Value::as_array_mut)
+        {
+            for instance in instances.iter_mut().filter_map(Value::as_object_mut) {
+                for key in ["access_key", "secret_key"] {
+                    if let Some(secret) = instance.get_mut(key) {
+                        mask_string(secret);
+                    }
                 }
             }
         }
@@ -435,6 +613,50 @@ mod tests {
     }
 
     #[test]
+    fn secret_files_resolve_and_are_exclusive_with_inline_secrets() {
+        let dir =
+            std::env::temp_dir().join(format!("cachette-secret-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("hmac"), "file-secret-0123456789\n").expect("hmac file");
+        std::fs::write(dir.join("jwt"), "jwt-secret-0123456789\r\n").expect("jwt file");
+
+        let text = "[auth]\nsecret_file = \"hmac\"\njwt_secret_file = \"jwt\"\n\
+                    [auth.forge.\"ci\"]\nhmac_secret_file = \"hmac\"\n";
+        let mut config = from_sources(Some(text), &[]).expect("parses");
+        resolve_secret_files(&mut config, Some(&dir.join("cachette.toml"))).expect("resolves");
+        assert_eq!(
+            config.auth.secret.as_deref(),
+            Some("file-secret-0123456789")
+        );
+        assert_eq!(
+            config.auth.jwt_secret.as_deref(),
+            Some("jwt-secret-0123456789")
+        );
+        assert_eq!(
+            config.auth.forge["ci"].hmac_secret.as_deref(),
+            Some("file-secret-0123456789")
+        );
+
+        let mut both = from_sources(
+            Some("[auth]\nsecret = \"inline\"\nsecret_file = \"hmac\"\n"),
+            &[],
+        )
+        .expect("parses");
+        assert!(matches!(
+            resolve_secret_files(&mut both, Some(&dir.join("cachette.toml"))),
+            Err(ConfigError::SecretXor { .. })
+        ));
+        let mut missing =
+            from_sources(Some("[auth]\nsecret_file = \"nope\"\n"), &[]).expect("parses");
+        assert!(matches!(
+            resolve_secret_files(&mut missing, Some(&dir.join("cachette.toml"))),
+            Err(ConfigError::SecretFile { .. })
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn example_fixture_parses_cleanly_and_matches_defaults() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cachette.example.toml");
         let text = std::fs::read_to_string(&path).expect("cachette.example.toml exists");
@@ -526,6 +748,35 @@ mod tests {
         // An explicit but missing path must be an error, NOT a silent fallback
         // to the platform default file.
         load(Some(dir.join("missing.toml"))).expect_err("explicit missing path is an error");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v13_state_paths_follow_the_config_file_or_explicit_db() {
+        let dir = std::env::temp_dir().join(format!("cachette-state-paths-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let config_file = dir.join("cachette.toml");
+        // A v1.3 config (explicit instances) so the legacy data_path derivation
+        // does not apply and the config-file default can be observed.
+        let base = "[server]\nlisten = \"127.0.0.1:0\"\n\n[[storage.instances]]\nname = 'default'\ntype = 'fs'\npath = '/tmp/cache-payload'\n\n[auth]\nsecret = \"0123456789abcdef\"\n";
+        std::fs::write(&config_file, base).expect("write config");
+
+        let config = load(Some(config_file.clone())).expect("load config");
+        assert_eq!(config.data_path, dir.join("cachette.db"));
+        assert_eq!(config.state_dir(), dir);
+        assert_eq!(config.cert_path(), dir.join("identity"));
+
+        let explicit_db = dir.join("custom.db");
+        let with_db = format!(
+            "[server]\ndata_path = '{}'\n{}",
+            explicit_db.display(),
+            base.trim_start_matches("[server]\n")
+        );
+        std::fs::write(&config_file, with_db).expect("write config");
+        let config = load(Some(config_file.clone())).expect("load config");
+        assert_eq!(config.data_path, explicit_db);
+        assert_eq!(config.state_dir(), dir);
 
         std::fs::remove_dir_all(&dir).ok();
     }

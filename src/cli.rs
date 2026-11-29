@@ -6,6 +6,32 @@ use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
 
+/// Sort keys accepted by `cluster status --sort`, across both tables.
+const SORT_KEYS: &[&str] = &[
+    "node", "id", "type", "size", "used", "avail", "use%", "instance", "logical", "unique",
+    "saved", "dedup%",
+];
+
+/// Validate the comma-separated `--sort` spec so a typo is a usage error
+/// instead of silently unsorted output. A key absent from one table is still
+/// ignored there, since the two tables expose different columns.
+fn parse_sort_keys(raw: &str) -> Result<String, String> {
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let key = part.strip_prefix('-').unwrap_or(part).to_ascii_lowercase();
+        if !SORT_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "unknown sort key `{key}` (valid: {})",
+                SORT_KEYS.join(", ")
+            ));
+        }
+    }
+    Ok(raw.to_owned())
+}
+
 /// Cachette - GitHub Actions cache server (v1 artifactcache + Twirp v2).
 #[derive(Debug, Parser)]
 #[command(version)]
@@ -37,17 +63,37 @@ pub enum Command {
         action: Option<IdentityCommand>,
     },
     /// Recompute every published entry's stored digest and report mismatches.
-    Verify,
+    Verify {
+        /// Storage instance to operate on (default: `default`).
+        #[arg(long, value_name = "name")]
+        storage: Option<String>,
+    },
     /// Inspect or prune cached entries (offline; takes the data-dir lock).
     Cache {
+        /// Storage instance to operate on (default: `default`).
+        #[arg(long, value_name = "name")]
+        storage: Option<String>,
         /// `list` or `prune`.
         #[command(subcommand)]
         action: CacheCommand,
     },
     /// Run the reservation reaper and orphan-blob sweep once, then exit.
-    Gc,
-    /// Check config, data dir, SQLite, identity, seeds, and disk headroom.
-    Doctor,
+    Gc {
+        /// Storage instance to operate on (default: `default`).
+        #[arg(long, value_name = "name")]
+        storage: Option<String>,
+    },
+    /// Check config, data dir, SQLite, identity, seeds, and disk headroom, or
+    /// migrate a v1.2 config/data layout to v1.3.
+    Doctor {
+        #[command(subcommand)]
+        action: Option<DoctorCommand>,
+    },
+    /// Offline control-plane state migration and restore.
+    State {
+        #[command(subcommand)]
+        action: StateCommand,
+    },
     /// Mint tokens for the configured secret: Forgejo HMAC headers (the
     /// default) or a buildx `type=gha` bearer JWT (`buildx-jwt`).
     Token {
@@ -55,11 +101,97 @@ pub enum Command {
         #[command(subcommand)]
         action: TokenCommand,
     },
+    /// Configuration utilities.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
     /// Print the live cluster member table from a running server.
     Cluster {
         /// `status`.
         #[command(subcommand)]
         action: ClusterCommand,
+    },
+}
+
+/// `cachette config <action>`.
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum ConfigCommand {
+    /// Print the complete generated example config.
+    Example,
+}
+
+/// `cachette doctor <action>`.
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum DoctorCommand {
+    /// Full migration: back up, write the new config, move state and data.
+    Migrate {
+        /// Config file to migrate in place.
+        file: PathBuf,
+        /// Pause after the config write so it can be edited before file moves.
+        #[arg(long)]
+        let_me_edit: bool,
+        /// Accept CAUTION-level changes.
+        #[arg(long)]
+        ack_caution: bool,
+        /// Typed confirmation for a DANGER step (`migrate-state`, ...).
+        #[arg(long = "confirm", value_name = "action")]
+        confirm: Vec<String>,
+    },
+    /// Config-only migration; no data is moved.
+    MigrateConfig {
+        file: PathBuf,
+        /// Replace the original (old config is copied to `<file>.bak`).
+        #[arg(long)]
+        write: bool,
+        #[arg(long)]
+        ack_caution: bool,
+    },
+}
+
+/// `cachette state <action>`.
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum StateCommand {
+    /// Copy the control plane to a new directory.
+    Migrate {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+        #[arg(long = "confirm", value_name = "action")]
+        confirm: Option<String>,
+    },
+    /// Restore a verified snapshot archive.
+    Restore {
+        archive: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Convert the legacy hashed payload layout to the v1.3 hierarchy.
+    /// Hidden until the conversion lands in 1.4.0.
+    #[command(hide = true)]
+    Layout {
+        #[arg(long = "confirm", value_name = "action")]
+        confirm: Option<String>,
+    },
+    /// Re-tag legacy `""` rows into their real namespaces.
+    Retag {
+        /// Repeatable `old=new` pairs.
+        #[arg(long = "retag", value_name = "old=new")]
+        retag: Vec<String>,
+        /// Optional TOML mapping file for bulk rewrites.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long = "confirm", value_name = "action")]
+        confirm: Option<String>,
+    },
+    /// Delete a migrated source after verification.
+    DeleteSource {
+        backup: PathBuf,
+        #[arg(long = "confirm", value_name = "action")]
+        confirm: Option<String>,
     },
 }
 
@@ -145,11 +277,56 @@ pub enum MintKind {
 /// `cachette cluster <action>`.
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum ClusterCommand {
-    /// Print the member table once, or follow it with `--watch`.
+    /// Rich cluster overview: peers, storage, and dedup savings.
     Status {
-        /// Refresh every few seconds until interrupted.
+        /// Comma-separated sort keys (optional leading `-` for descending),
+        /// e.g. `used,-node`. Applied to both tables.
+        #[arg(long, value_name = "KEYS", value_parser = parse_sort_keys)]
+        sort: Option<String>,
+        /// Table colours: auto, none, dark, light, or ansi.
+        #[arg(
+            long,
+            value_name = "THEME",
+            value_parser = ["auto", "none", "dark", "light", "ansi"],
+            default_value = "auto"
+        )]
+        theme: String,
+    },
+    /// Inspect or edit the live peer table.
+    Peer {
+        #[command(subcommand)]
+        action: PeerCommand,
+    },
+}
+
+/// `cachette cluster peer <action>`.
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum PeerCommand {
+    /// Print the peer table once, or follow it with `--watch[=INTERVAL]`.
+    List {
+        #[arg(long, num_args = 0..=1, default_missing_value = "2s", value_name = "INTERVAL")]
+        watch: Option<String>,
+    },
+    /// Add a peer address (identity optional; use `--node-id` and
+    /// `--fingerprint` to seed it already identified).
+    Add {
+        addr: String,
         #[arg(long)]
-        watch: bool,
+        node_id: Option<String>,
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+    /// Remove a peer by node id, fingerprint, or address.
+    Remove { peer: String },
+    /// Edit a peer's address or identity in place.
+    Edit {
+        peer: String,
+        #[arg(long)]
+        addr: Option<String>,
+        #[arg(long)]
+        node_id: Option<String>,
+        #[arg(long)]
+        fingerprint: Option<String>,
     },
 }
 
@@ -209,21 +386,22 @@ mod tests {
     fn ops_subcommands_parse() {
         assert_eq!(
             Cli::try_parse_from(["cachette", "verify"]).unwrap().command,
-            Some(Command::Verify)
+            Some(Command::Verify { storage: None })
         );
         assert_eq!(
             Cli::try_parse_from(["cachette", "gc"]).unwrap().command,
-            Some(Command::Gc)
+            Some(Command::Gc { storage: None })
         );
         assert_eq!(
             Cli::try_parse_from(["cachette", "doctor"]).unwrap().command,
-            Some(Command::Doctor)
+            Some(Command::Doctor { action: None })
         );
         assert_eq!(
             Cli::try_parse_from(["cachette", "cache", "list", "--json"])
                 .unwrap()
                 .command,
             Some(Command::Cache {
+                storage: None,
                 action: CacheCommand::List { json: true }
             })
         );
@@ -232,6 +410,7 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Command::Cache {
+                storage: None,
                 action: CacheCommand::Prune {
                     older_than: String::from("7d"),
                     dry_run: false,
@@ -239,11 +418,49 @@ mod tests {
             })
         );
         assert_eq!(
-            Cli::try_parse_from(["cachette", "cluster", "status", "--watch"])
+            Cli::try_parse_from(["cachette", "cluster", "status"])
                 .unwrap()
                 .command,
             Some(Command::Cluster {
-                action: ClusterCommand::Status { watch: true }
+                action: ClusterCommand::Status {
+                    sort: None,
+                    theme: String::from("auto"),
+                }
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from([
+                "cachette",
+                "cluster",
+                "status",
+                "--sort",
+                "used,-node",
+                "--theme",
+                "light"
+            ])
+            .unwrap()
+            .command,
+            Some(Command::Cluster {
+                action: ClusterCommand::Status {
+                    sort: Some(String::from("used,-node")),
+                    theme: String::from("light"),
+                }
+            })
+        );
+        assert!(
+            Cli::try_parse_from(["cachette", "cluster", "status", "--sort", "use"])
+                .is_err_and(|err| err.to_string().contains("unknown sort key `use`"))
+        );
+        assert_eq!(
+            Cli::try_parse_from(["cachette", "cluster", "peer", "list", "--watch", "2m"])
+                .unwrap()
+                .command,
+            Some(Command::Cluster {
+                action: ClusterCommand::Peer {
+                    action: PeerCommand::List {
+                        watch: Some(String::from("2m")),
+                    }
+                }
             })
         );
     }

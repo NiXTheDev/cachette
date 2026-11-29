@@ -32,7 +32,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::config::{Eviction, MinFree, Quotas};
@@ -290,7 +290,8 @@ pub struct EvictionService {
     metrics: Option<Arc<crate::metrics::Metrics>>,
     /// Optional per-namespace limits (v1.2 workstream F,
     /// `docs/shared-cache.md` §5); the default enforces none.
-    quotas: Arc<Quotas>,
+    /// Shared handle so SIGHUP quota reloads reach the background sweep.
+    quotas: Arc<RwLock<Arc<Quotas>>>,
 }
 
 impl EvictionService {
@@ -303,7 +304,7 @@ impl EvictionService {
             leases,
             budget: DEFAULT_SWEEP_BUDGET,
             metrics: None,
-            quotas: Arc::new(Quotas::default()),
+            quotas: Arc::new(RwLock::new(Arc::new(Quotas::default()))),
         }
     }
 
@@ -318,7 +319,7 @@ impl EvictionService {
     /// swept before the global floor on every sweep (v1.2 workstream F,
     /// `docs/shared-cache.md` §5).
     #[must_use]
-    pub fn with_quotas(mut self, quotas: Arc<Quotas>) -> Self {
+    pub fn with_quotas(mut self, quotas: Arc<RwLock<Arc<Quotas>>>) -> Self {
         self.quotas = quotas;
         self
     }
@@ -361,7 +362,13 @@ impl EvictionService {
         };
         // Quotas need eviction to be enforceable; `none` leaves them as
         // advisory limits (the admin chose "never delete").
-        if self.policy != Eviction::None && self.quotas.is_configured() {
+        let quotas = Arc::clone(
+            &self
+                .quotas
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if self.policy != Eviction::None && quotas.is_configured() {
             let unmet = self.sweep_quotas(storage, capacity, &mut report).await?;
             if report.outcome == SweepOutcome::BudgetExhausted {
                 return Ok(report);
@@ -428,12 +435,18 @@ impl EvictionService {
         report: &mut SweepReport,
     ) -> std::io::Result<bool> {
         let started = Instant::now();
+        let quotas = Arc::clone(
+            &self
+                .quotas
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let mut over: Vec<(String, u64, u64)> = storage
-            .usage_by_namespace()
+            .instance_usage_by_namespace()
             .await?
             .into_iter()
             .filter_map(|(namespace, used)| {
-                let limit = self.quotas.limit_for(&namespace)?;
+                let limit = quotas.limit_for(&namespace)?;
                 (used > limit).then_some((namespace, used, limit))
             })
             .collect();
@@ -447,6 +460,8 @@ impl EvictionService {
             // A scoped view reads and deletes exactly this namespace's
             // rows; the key alone is not unique across namespaces.
             let view = storage.scoped(&namespace);
+            // Namespace-scoped: this view deletes by key, so the candidates
+            // must come from the same namespace the view addresses.
             let entries = view.list().await?;
             let candidates: Vec<&EntryStat> = eviction_order(self.policy, &entries)
                 .into_iter()
@@ -495,15 +510,17 @@ impl EvictionService {
         Ok(unmet)
     }
 
-    /// Eviction candidates from every namespace, unleased, in policy
-    /// order. The namespace is part of a row's identity, so it is the
-    /// first tie-break before the key.
+    /// Eviction candidates from every namespace of this instance, unleased,
+    /// in policy order. Both the usage list and the candidate views are
+    /// instance/namespace scoped; the global trait views would let one
+    /// instance's sweep address another's rows. The namespace is part of a
+    /// row's identity, so it is the first tie-break before the key.
     async fn global_candidates<S: StorageBackend + ?Sized>(
         &self,
         storage: &S,
     ) -> std::io::Result<Vec<(String, EntryStat)>> {
         let mut entries = Vec::new();
-        for (namespace, _) in storage.usage_by_namespace().await? {
+        for (namespace, _) in storage.instance_usage_by_namespace().await? {
             let view = storage.scoped(&namespace);
             for entry in view.list().await? {
                 if !self.leases.is_leased(&entry.key) {
@@ -570,6 +587,8 @@ pub struct ReapReport {
     pub zero_ref_chunk_rows_purged: u64,
     /// Idle per-key chunk locks dropped (T52): unbounded otherwise.
     pub chunk_locks_swept: u64,
+    /// Idle remote-cache object locks dropped.
+    pub blob_locks_swept: u64,
 }
 
 impl Reaper {
@@ -597,6 +616,7 @@ impl Reaper {
         let orphan_blobs_swept = storage.sweep_orphan_blobs(cutoff).await?;
         let chunks = storage.sweep_orphan_chunks(cutoff).await?;
         let chunk_locks_swept = storage.sweep_chunk_locks();
+        let blob_locks_swept = storage.sweep_blob_locks();
         Ok(ReapReport {
             reservations_reaped,
             orphan_blobs_swept,
@@ -604,6 +624,7 @@ impl Reaper {
             chunk_temps_swept: chunks.temps,
             zero_ref_chunk_rows_purged: chunks.rows,
             chunk_locks_swept,
+            blob_locks_swept,
         })
     }
 }
@@ -625,6 +646,7 @@ mod tests {
     use crate::config::QuotasConfig;
     use crate::storage::ByteStream;
     use crate::storage::MemoryStorage;
+    use crate::storage::fs::FsStorage;
 
     static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -990,8 +1012,8 @@ mod tests {
         assert_eq!(report.outcome, SweepOutcome::FloorReached);
     }
 
-    fn quotas(pairs: &[(&str, &str)]) -> Arc<Quotas> {
-        Arc::new(
+    fn quotas(pairs: &[(&str, &str)]) -> Arc<RwLock<Arc<Quotas>>> {
+        Arc::new(RwLock::new(Arc::new(
             QuotasConfig(
                 pairs
                     .iter()
@@ -1000,7 +1022,7 @@ mod tests {
             )
             .parse()
             .expect("valid quotas"),
-        )
+        )))
     }
 
     /// `docs/shared-cache.md` §5: an over-quota namespace is swept down to
@@ -1258,5 +1280,68 @@ mod tests {
             .expect("stat")
             .expect("indexed entry survives");
         assert_eq!(stat.size, 4);
+    }
+
+    /// Regression: a quota sweep for namespace `a` must not touch the same
+    /// key in namespace `b`, even in a shared control DB.
+    #[tokio::test]
+    async fn quota_sweep_evicts_only_the_over_quota_namespace() {
+        let dir = TestDir::new();
+        let db = dir.path().join("control.db");
+        let storage = FsStorage::open_cdc_with_db(dir.path().join("payload"), &db, None)
+            .expect("open storage");
+
+        for namespace in ["a", "b"] {
+            let view = storage.scoped(namespace);
+            view.put_stream("k", Box::pin(Cursor::new(vec![7_u8; 2048])))
+                .await
+                .expect("put");
+            view.finalize("k").await.expect("finalize");
+        }
+
+        let quotas = Arc::new(RwLock::new(Arc::new(
+            QuotasConfig(
+                [
+                    (String::from("default"), String::from("10KiB")),
+                    (String::from("a"), String::from("1KiB")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .parse()
+            .expect("valid quotas"),
+        )));
+        let service =
+            EvictionService::new(Eviction::Lru, Arc::new(LeaseSet::new(DEFAULT_BORROW_TTL)))
+                .with_quotas(quotas);
+        let mut capacity = Capacity {
+            total: 10000,
+            used: 4096,
+            min_free: 0,
+            max_size: 10000,
+        };
+        service
+            .sweep(&storage, &mut capacity)
+            .await
+            .expect("quota sweep");
+
+        assert!(
+            storage
+                .scoped("a")
+                .stat("k")
+                .await
+                .expect("stat a")
+                .is_none(),
+            "over-quota namespace entry was removed"
+        );
+        assert!(
+            storage
+                .scoped("b")
+                .stat("k")
+                .await
+                .expect("stat b")
+                .is_some(),
+            "other namespace must keep its same-key entry"
+        );
     }
 }

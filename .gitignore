@@ -1,4 +1,4 @@
 /target
 /\.omo
-/handoff-actions-cache\.md
 temp/
+**.log

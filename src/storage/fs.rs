@@ -50,13 +50,14 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blake3::Hasher;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::RwLock;
 
 use super::{
     BoxFuture, ByteStream, Chunk, ChunkOutcome, ChunkRange, EntryStat, StorageBackend,
+    blob::{BlobStore, FsBlobStore},
     cdc::{self, CdcParams},
     complete,
     digest::{self, DigestWriter},
@@ -192,6 +193,13 @@ pub struct FsStorage {
     /// derivation, so rows written before namespaces existed stay reachable;
     /// other namespaces get their own ids and their own accounting.
     namespace: String,
+    /// Where `whole`-layout payload bytes actually live. Local for `fs`, a
+    /// remote object behind a read-through cache for the v1.3 backends.
+    blob: Arc<dyn BlobStore>,
+    /// Owning storage instance. The legacy `default` keeps the v1.1/v1.2 id
+    /// derivation; named instances are hashed into ids and namespace keys so
+    /// two instances sharing a control DB cannot see each other's rows.
+    instance: String,
 }
 
 /// What one orphan-chunk sweep pass reclaimed (docs/cdc.md §GC).
@@ -259,10 +267,97 @@ impl FsStorage {
     /// deletes are layout-aware either way (docs/cdc.md).
     pub fn open_cdc(root: impl AsRef<Path>, cdc: Option<CdcParams>) -> io::Result<Self> {
         let root = root.as_ref().to_path_buf();
+        let db = root.join("cachette.sqlite3");
+        Self::open_cdc_with_db(root, db, cdc)
+    }
+
+    /// [`FsStorage::open_cdc`] with the control database at an explicit path.
+    /// The root still holds payloads only; the DB (and its WAL/SHM sidecars)
+    /// live under `server.data_path` in v1.3, shared by all instances.
+    pub fn open_cdc_with_db(
+        root: impl AsRef<Path>,
+        db_path: impl AsRef<Path>,
+        cdc: Option<CdcParams>,
+    ) -> io::Result<Self> {
+        Self::open_with_store(root, db_path, cdc, Arc::new(FsBlobStore))
+    }
+
+    /// Open an existing index read-only for offline inspection commands that
+    /// must work while the server is running. No directories are created and
+    /// boot reconciliation (which writes) is skipped.
+    pub fn open_readonly_with_db(
+        root: impl AsRef<Path>,
+        db_path: impl AsRef<Path>,
+    ) -> io::Result<Self> {
+        let conn =
+            Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
+        conn.busy_timeout(Duration::from_secs(5)).map_err(sql)?;
+        Ok(Self {
+            root: root.as_ref().to_path_buf(),
+            conn: Arc::new(Mutex::new(conn)),
+            gate: Arc::new(RwLock::new(())),
+            chunk_locks: Arc::new(Mutex::new(HashMap::new())),
+            cdc: None,
+            namespace: String::new(),
+            blob: Arc::new(crate::storage::blob::FsBlobStore),
+            instance: String::from("default"),
+        })
+    }
+
+    /// [`Self::open_readonly_with_db`] for a named instance with an explicit
+    /// payload store.
+    pub fn open_readonly_instance_with_store(
+        root: impl AsRef<Path>,
+        db_path: impl AsRef<Path>,
+        blob: Arc<dyn BlobStore>,
+        instance: String,
+    ) -> io::Result<Self> {
+        let conn =
+            Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
+        conn.busy_timeout(Duration::from_secs(5)).map_err(sql)?;
+        Ok(Self {
+            root: root.as_ref().to_path_buf(),
+            conn: Arc::new(Mutex::new(conn)),
+            gate: Arc::new(RwLock::new(())),
+            chunk_locks: Arc::new(Mutex::new(HashMap::new())),
+            cdc: None,
+            namespace: String::new(),
+            blob,
+            instance,
+        })
+    }
+
+    /// [`FsStorage::open_cdc_with_db`] with an explicit payload store. Remote
+    /// backends keep parts/chunks/tmp local but publish whole blobs through
+    /// `blob`; the index and its B5 ordering stay exactly the same.
+    pub fn open_with_store(
+        root: impl AsRef<Path>,
+        db_path: impl AsRef<Path>,
+        cdc: Option<CdcParams>,
+        blob: Arc<dyn BlobStore>,
+    ) -> io::Result<Self> {
+        Self::open_instance_with_store(root, db_path, cdc, blob, String::from("default"))
+    }
+
+    /// [`Self::open_with_store`] with an explicit owning instance name.
+    pub fn open_instance_with_store(
+        root: impl AsRef<Path>,
+        db_path: impl AsRef<Path>,
+        cdc: Option<CdcParams>,
+        blob: Arc<dyn BlobStore>,
+        instance: String,
+    ) -> io::Result<Self> {
+        let root = root.as_ref().to_path_buf();
         for dir in ["blobs", "chunks", "parts", "tmp"] {
             std::fs::create_dir_all(root.join(dir))?;
         }
-        let mut conn = Connection::open(root.join("cachette.sqlite3")).map_err(sql)?;
+        let db_path = db_path.as_ref();
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(db_path).map_err(sql)?;
         conn.busy_timeout(Duration::from_secs(5)).map_err(sql)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
             .map_err(sql)?;
@@ -294,6 +389,8 @@ impl FsStorage {
             chunk_locks: Arc::new(Mutex::new(HashMap::new())),
             cdc,
             namespace: String::new(),
+            blob,
+            instance,
         };
         storage.reconcile()?;
         Ok(storage)
@@ -313,12 +410,21 @@ impl FsStorage {
             chunk_locks: Arc::clone(&self.chunk_locks),
             cdc: self.cdc,
             namespace: namespace.to_owned(),
+            blob: Arc::clone(&self.blob),
+            instance: self.instance.clone(),
         }
     }
 
     /// The id of the entry `key` resolves to in this view's namespace.
     fn entry_id_for(&self, key: &str) -> String {
-        entry_id_in(&self.namespace, key)
+        entry_id_in_instance(&self.instance, &self.namespace, key)
+    }
+
+    /// Namespace key as stored in the shared index. `default` keeps legacy
+    /// values verbatim; named instances are prefixed so accounting, chunk
+    /// manifests and quota usage stay instance-local.
+    fn scoped_namespace(&self, namespace: &str) -> String {
+        scoped_namespace(&self.instance, namespace)
     }
 
     /// Re-hash every published blob and compare it with the digest recorded
@@ -332,14 +438,15 @@ impl FsStorage {
     pub fn verify_all(&self) -> io::Result<Vec<VerifyReport>> {
         let rows: Vec<(String, String, i64, String, String)> = {
             let conn = lock(&self.conn)?;
+            let namespace = self.scoped_namespace(&self.namespace);
             let mut stmt = conn
                 .prepare(
                     "SELECT id, key, size, digest, layout FROM entries \
-                     WHERE complete = 1 ORDER BY key",
+                     WHERE complete = 1 AND namespace = ?1 ORDER BY key",
                 )
                 .map_err(sql)?;
             let rows = stmt
-                .query_map([], |row| {
+                .query_map([&namespace], |row| {
                     Ok((
                         row.get(0)?,
                         row.get(1)?,
@@ -356,6 +463,10 @@ impl FsStorage {
             let recorded = u64::try_from(size).unwrap_or(0);
             let health = if layout == "chunked" {
                 self.verify_chunked(&id, recorded, &stored)?
+            } else if !self.blob.local_authoritative() && !self.blob_path(&id).exists() {
+                // Remote blobs are verified by their upload digest; their
+                // local cache file is disposable. An empty cache is healthy.
+                EntryHealth::Ok
             } else {
                 let blob = self.blob_path(&id);
                 match std::fs::metadata(&blob) {
@@ -509,6 +620,10 @@ impl FsStorage {
         let conn = Arc::clone(&self.conn);
         let blobs = self.root.join("blobs");
         blocking(move || {
+            // The known set is deliberately global: entry ids are already
+            // instance-scoped hashes, so rows from other instances can only
+            // protect a same-named rowless file (a harmless leak), while a
+            // per-instance filter would risk sweeping a live blob.
             let known: std::collections::HashSet<String> = {
                 let conn = lock(&conn)?;
                 let mut stmt = conn
@@ -606,6 +721,12 @@ impl FsStorage {
                         .map_err(sql)?;
                 }
                 swept.rows = u64::try_from(stale.len()).unwrap_or(u64::MAX);
+                // This set must stay global. Chunk ids are content hashes and
+                // one shared row can serve entries in several instances; its
+                // namespace records only the first owner. Filtering by this
+                // instance would delete a chunk file another instance needs.
+                // The zero-ref purge above is global for the same reason: it
+                // only removes rows with no live referrer in ANY namespace.
                 let mut stmt = conn.prepare("SELECT id FROM chunks").map_err(sql)?;
                 let rows = stmt
                     .query_map([], |row| row.get::<_, String>(0))
@@ -687,7 +808,7 @@ impl FsStorage {
         loop {
             let picked = {
                 let conn = lock(&self.conn)?;
-                pick_whole_entry(&conn, skip)?
+                pick_whole_entry(&conn, &self.scoped_namespace(&self.namespace), skip)?
             };
             let Some((id, blob_bytes, digest, namespace)) = picked else {
                 return Ok(BackfillStep::Exhausted);
@@ -765,13 +886,14 @@ impl FsStorage {
     /// rows carrying a content digest (docs/cdc.md, Migration).
     pub async fn pending_whole_entries(&self) -> io::Result<u64> {
         let conn = Arc::clone(&self.conn);
+        let namespace = self.scoped_namespace(&self.namespace);
         blocking(move || {
             let conn = lock(&conn)?;
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM entries \
-                     WHERE complete = 1 AND layout = 'whole' AND digest != ''",
-                    [],
+                     WHERE complete = 1 AND layout = 'whole' AND digest != '' AND namespace = ?1",
+                    [&namespace],
                     |row| row.get(0),
                 )
                 .map_err(sql)?;
@@ -794,7 +916,7 @@ impl FsStorage {
         let tmp = self.tmp_path(&id);
         let part = self.part_path(&id);
         let conn = Arc::clone(&self.conn);
-        let namespace = self.namespace.clone();
+        let namespace = self.scoped_namespace(&self.namespace);
         let key = key.to_owned();
         let bytes = bytes.to_vec();
         let _gate = self.gate.write().await;
@@ -837,6 +959,48 @@ impl FsStorage {
         self.root.join("tmp").join(format!("{id}.tmp"))
     }
 
+    /// Layout of a committed entry, used to decide whether a blob needs to be
+    /// published to a remote store (chunked entries have no blob).
+    async fn committed_layout(&self, id: &str) -> io::Result<Option<String>> {
+        let conn = Arc::clone(&self.conn);
+        let id = id.to_owned();
+        blocking(move || {
+            let conn = lock(&conn)?;
+            conn.query_row(
+                "SELECT layout FROM entries WHERE id = ?1 AND complete = 1",
+                [&id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql)
+        })
+        .await
+    }
+
+    /// Push a just-committed whole blob to a remote store. Failure is
+    /// compensated by dropping the row, so a failed upload never leaves a
+    /// visible entry whose bytes are unavailable.
+    async fn publish_committed(&self, id: &str) -> io::Result<()> {
+        if self.committed_layout(id).await?.as_deref() != Some("whole") {
+            return Ok(());
+        }
+        let path = self.blob_path(id);
+        if let Err(err) = self.blob.publish(id, &path).await {
+            let conn = Arc::clone(&self.conn);
+            let id = id.to_owned();
+            let _ = blocking(move || {
+                let conn = lock(&conn)?;
+                conn.execute("DELETE FROM entries WHERE id = ?1", [&id])
+                    .map_err(sql)?;
+                Ok::<(), io::Error>(())
+            })
+            .await;
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Per-reservation async mutex serializing chunk staging for `key`.
     fn chunk_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.chunk_locks.lock().expect("chunk lock map poisoned");
@@ -853,6 +1017,42 @@ impl FsStorage {
     /// has no other clones, and this check, like [`Self::chunk_lock`]'s clone,
     /// happens under the map mutex, so a sweep can never remove a lock that a
     /// task is holding or waiting on.
+    /// All accounting rows belonging to this instance, with the public
+    /// namespace name. A named instance owns keys under `name\0`; the legacy
+    /// `default` instance owns every key without an instance prefix.
+    fn instance_accounting(&self, conn: &Connection) -> io::Result<Vec<(String, i64)>> {
+        accounting_for_instance(conn, &self.instance)
+    }
+
+    /// Bytes accounted to all namespaces of this instance. The trait-level
+    /// `used_bytes()` is the global shared-index total.
+    pub async fn instance_used_bytes(&self) -> io::Result<u64> {
+        let conn = Arc::clone(&self.conn);
+        let instance = self.instance.clone();
+        blocking(move || {
+            let conn = lock(&conn)?;
+            let rows = accounting_for_instance(&conn, &instance)?;
+            Ok(rows.into_iter().map(|(_, used)| used.max(0) as u64).sum())
+        })
+        .await
+    }
+
+    /// Namespace usage for every namespace of this instance, with public
+    /// names. Eviction uses this instead of the global trait view.
+    pub async fn instance_usage_by_namespace(&self) -> io::Result<Vec<(String, u64)>> {
+        let conn = lock(&self.conn)?;
+        let rows = self.instance_accounting(&conn)?;
+        Ok(rows
+            .into_iter()
+            .map(|(namespace, used)| (namespace, used.max(0) as u64))
+            .collect())
+    }
+
+    /// Sweep idle per-object locks held by a remote payload store.
+    pub fn sweep_blob_locks(&self) -> u64 {
+        self.blob.sweep_locks()
+    }
+
     pub fn sweep_chunk_locks(&self) -> u64 {
         let mut locks = self.chunk_locks.lock().expect("chunk lock map poisoned");
         let before = locks.len();
@@ -885,8 +1085,12 @@ impl FsStorage {
             // the files' refcounts and accounting stay truthful.
             let intact = if layout == "chunked" {
                 self.chunked_entry_intact(&conn, &id)?
-            } else {
+            } else if self.blob.local_authoritative() {
                 self.blob_path(&id).exists()
+            } else {
+                // A remote backend's local blob is only a read-through
+                // cache; absence says nothing about the authoritative copy.
+                true
             };
             if !intact {
                 release_entry_manifest(&conn, &id)?;
@@ -1005,6 +1209,59 @@ impl FsStorage {
 }
 
 impl StorageBackend for FsStorage {
+    fn capabilities(&self) -> super::blob::Capabilities {
+        self.blob.capabilities()
+    }
+
+    fn used_bytes_sync(&self) -> u64 {
+        let conn = lock(&self.conn).expect("storage index poisoned");
+        accounting_for_instance(&conn, &self.instance)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, used)| used.max(0) as u64)
+            .sum()
+    }
+
+    fn dedup_stats(&self) -> (u64, u64, u64) {
+        let conn = lock(&self.conn).expect("storage index poisoned");
+        // Filter in Rust, not on `hex(namespace)`: a hex '00' substring can
+        // straddle two non-NUL bytes (0xF0 0x0F -> "F00F"), which would drop
+        // an otherwise valid default-instance namespace.
+        let mut stmt = conn
+            .prepare(
+                "SELECT namespace, COALESCE(SUM(size * refs), 0), COALESCE(SUM(size), 0) \
+                 FROM chunks WHERE refs > 0 GROUP BY namespace",
+            )
+            .expect("dedup stats query");
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .expect("dedup stats rows");
+        let prefix = format!("{}\u{0}", self.instance);
+        let mut logical = 0_i64;
+        let mut unique = 0_i64;
+        for row in rows {
+            let (namespace, row_logical, row_unique) = row.expect("dedup stats row");
+            let owned = if self.instance == "default" {
+                !namespace.contains('\u{0}')
+            } else {
+                namespace.starts_with(&prefix)
+            };
+            if owned {
+                logical += row_logical;
+                unique += row_unique;
+            }
+        }
+        let logical = logical.max(0) as u64;
+        let unique = unique.max(0) as u64;
+        (logical, unique, logical.saturating_sub(unique))
+    }
+
     fn scoped(&self, namespace: &str) -> Arc<dyn StorageBackend> {
         // The inherent `FsStorage::scoped` builds a cheap namespaced view
         // (shared connection/gate/locks); boxing it satisfies the trait's
@@ -1051,6 +1308,33 @@ impl StorageBackend for FsStorage {
             }
             let _gate = self.gate.read().await;
             let id = self.entry_id_for(key);
+            // Remote stores keep only a sparse read-through cache locally, so
+            // fill the requested window before the existing local read path.
+            if !self.blob.local_authoritative() {
+                let (size, layout) = {
+                    let conn = Arc::clone(&self.conn);
+                    let id = id.clone();
+                    blocking(move || {
+                        let conn = lock(&conn)?;
+                        conn.query_row(
+                            "SELECT size, layout FROM entries WHERE id = ?1 AND complete = 1",
+                            [&id],
+                            |row| Ok((sql_u64(row.get(0)?), row.get::<_, String>(1)?)),
+                        )
+                        .optional()
+                        .map_err(sql)
+                    })
+                    .await?
+                    .ok_or_else(|| not_found(key))?
+                };
+                if layout == "whole" {
+                    let len = range.end.min(size).saturating_sub(range.start);
+                    if len > 0 {
+                        let path = self.blob_path(&id);
+                        self.blob.fetch_range(&id, &path, range.start, len).await?;
+                    }
+                }
+            }
             let key = key.to_owned();
             let key_hint = key.clone();
             let blob = self.blob_path(&id);
@@ -1167,9 +1451,10 @@ impl StorageBackend for FsStorage {
 
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            let namespace = self.namespace.clone();
+            let namespace = self.scoped_namespace(&self.namespace);
             let _gate = self.gate.write().await;
             let id = self.entry_id_for(key);
+            let remote_id = id.clone();
             let blob = self.blob_path(&id);
             let part = self.part_path(&id);
             let chunks_dir = self.root.join("chunks");
@@ -1199,7 +1484,9 @@ impl StorageBackend for FsStorage {
                 }
                 Ok(())
             })
-            .await
+            .await?;
+            self.blob.remove(&remote_id).await?;
+            Ok(())
         })
     }
 
@@ -1236,16 +1523,17 @@ impl StorageBackend for FsStorage {
         Box::pin(async move {
             let _gate = self.gate.read().await;
             let conn = Arc::clone(&self.conn);
+            let namespace = self.scoped_namespace(&self.namespace);
             blocking(move || {
                 let conn = lock(&conn)?;
                 let mut stmt = conn
                     .prepare(
                         "SELECT key, size, created_at, accessed_at FROM entries \
-                         WHERE complete = 1 ORDER BY key",
+                         WHERE complete = 1 AND namespace = ?1 ORDER BY key",
                     )
                     .map_err(sql)?;
                 let rows = stmt
-                    .query_map([], |row| {
+                    .query_map([&namespace], |row| {
                         Ok(EntryStat {
                             key: row.get(0)?,
                             size: sql_u64(row.get(1)?),
@@ -1262,9 +1550,10 @@ impl StorageBackend for FsStorage {
 
     fn finalize<'a>(&'a self, key: &'a str) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            let namespace = self.namespace.clone();
+            let namespace = self.scoped_namespace(&self.namespace);
             let _gate = self.gate.write().await;
             let id = self.entry_id_for(key);
+            let publish_id = id.clone();
             let key = key.to_owned();
             let part = self.part_path(&id);
             let blob = self.blob_path(&id);
@@ -1407,7 +1696,9 @@ impl StorageBackend for FsStorage {
                 }
                 Ok(())
             })
-            .await
+            .await?;
+            self.publish_committed(&publish_id).await?;
+            Ok(())
         })
     }
 
@@ -1425,12 +1716,20 @@ impl StorageBackend for FsStorage {
         })
     }
 
+    fn instance_usage_by_namespace(&self) -> BoxFuture<'_, io::Result<Vec<(String, u64)>>> {
+        Box::pin(FsStorage::instance_usage_by_namespace(self))
+    }
+
     fn usage_by_namespace(&self) -> BoxFuture<'_, io::Result<Vec<(String, u64)>>> {
         Box::pin(async move {
             let conn = Arc::clone(&self.conn);
             blocking(move || {
                 let conn = lock(&conn)?;
-                all_namespace_used_bytes(&conn)
+                let all = all_namespace_used_bytes(&conn)?;
+                Ok(all
+                    .into_iter()
+                    .map(|(namespace, used)| (unscoped_namespace(&namespace), used))
+                    .collect())
             })
             .await
         })
@@ -1439,7 +1738,7 @@ impl StorageBackend for FsStorage {
     fn namespace_bytes(&self) -> BoxFuture<'_, io::Result<u64>> {
         Box::pin(async move {
             let conn = Arc::clone(&self.conn);
-            let namespace = self.namespace.clone();
+            let namespace = self.scoped_namespace(&self.namespace);
             blocking(move || {
                 let conn = lock(&conn)?;
                 let used = namespace_used_bytes(&conn, &namespace)?;
@@ -1457,7 +1756,7 @@ impl StorageBackend for FsStorage {
         expires_at: u64,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
-            let namespace = self.namespace.clone();
+            let namespace = self.scoped_namespace(&self.namespace);
             let id = self.entry_id_for(cache_id);
             let tmp = self.tmp_path(&id);
             let part = self.part_path(&id);
@@ -1503,6 +1802,7 @@ impl StorageBackend for FsStorage {
             let _gate = self.gate.read().await;
             let conn = Arc::clone(&self.conn);
             let key = key.to_owned();
+            let namespace = self.scoped_namespace(&self.namespace);
             let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
             blocking(move || {
                 let conn = lock(&conn)?;
@@ -1510,8 +1810,9 @@ impl StorageBackend for FsStorage {
                     .query_row(
                         "SELECT COUNT(*) FROM entries \
                          WHERE artifact_key = ?1 AND complete = 0 \
+                         AND namespace = ?3 \
                          AND (reservation_expires_at IS NULL OR reservation_expires_at > ?2)",
-                        params![key, now],
+                        params![key, now, namespace],
                         |row| row.get(0),
                     )
                     .map_err(sql)?;
@@ -1600,11 +1901,14 @@ impl StorageBackend for FsStorage {
             let _gate = self.gate.write().await;
             let root = self.root.clone();
             let conn = Arc::clone(&self.conn);
-            let namespace = self.namespace.clone();
+            let namespace = self.scoped_namespace(&self.namespace);
             let res_id = entry_id_in(&namespace, cache_id);
             let cache_id = cache_id.to_owned();
             let cdc: Option<CdcParams> = self.cdc;
+            let published: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let publish_slot = Arc::clone(&published);
             blocking(move || {
+                let publish_slot = publish_slot;
                 let now = unix_now();
                 let reservation: Option<(String, String, Option<i64>)> = {
                     let conn = lock(&conn)?;
@@ -1745,9 +2049,15 @@ impl StorageBackend for FsStorage {
                 }
                 let _ = std::fs::remove_dir_all(&dir);
                 let _ = std::fs::remove_file(root.join("parts").join(format!("{res_id}.part")));
+                *publish_slot.lock().expect("publish slot poisoned") = Some(blob_id);
                 Ok(())
             })
-            .await
+            .await?;
+            let maybe_id = published.lock().expect("publish slot poisoned").take();
+            if let Some(id) = maybe_id {
+                self.publish_committed(&id).await?;
+            }
+            Ok(())
         })
     }
 
@@ -1826,12 +2136,15 @@ impl StorageBackend for FsStorage {
             let _gate = self.gate.write().await;
             let root = self.root.clone();
             let conn = Arc::clone(&self.conn);
-            let namespace = self.namespace.clone();
+            let namespace = self.scoped_namespace(&self.namespace);
             let res_id = entry_id_in(&namespace, cache_id);
             let cache_id = cache_id.to_owned();
             let ordered = ordered_block_ids.to_vec();
             let cdc: Option<CdcParams> = self.cdc;
-            blocking(move || {
+            let published: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let publish_slot = Arc::clone(&published);
+            let total = blocking(move || {
+                let publish_slot = publish_slot;
                 let now = unix_now();
                 let reservation: Option<(String, String, Option<i64>)> = {
                     let conn = lock(&conn)?;
@@ -1970,9 +2283,15 @@ impl StorageBackend for FsStorage {
                 }
                 let _ = std::fs::remove_dir_all(&blocks);
                 let _ = std::fs::remove_file(root.join("parts").join(format!("{res_id}.part")));
+                *publish_slot.lock().expect("publish slot poisoned") = Some(blob_id);
                 Ok(total)
             })
-            .await
+            .await?;
+            let maybe_id = published.lock().expect("publish slot poisoned").take();
+            if let Some(id) = maybe_id {
+                self.publish_committed(&id).await?;
+            }
+            Ok(total)
         })
     }
 }
@@ -2356,15 +2675,21 @@ fn acquire_chunk_manifest(
 /// a caller-owned corruption park passed in as a dynamic `NOT IN`.
 fn pick_whole_entry(
     conn: &Connection,
+    namespace: &str,
     skip: &HashSet<String>,
 ) -> io::Result<Option<(String, u64, String, String)>> {
     let mut query = String::from(
         "SELECT id, size, digest, namespace FROM entries \
-         WHERE complete = 1 AND layout = 'whole' AND digest != ''",
+         WHERE complete = 1 AND layout = 'whole' AND digest != '' AND namespace = ?1",
     );
-    let mut values: Vec<String> = Vec::new();
+    let mut values: Vec<String> = vec![namespace.to_owned()];
     if !skip.is_empty() {
-        let placeholders = skip.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let placeholders = skip
+            .iter()
+            .enumerate()
+            .map(|(index, _)| format!("?{}", index + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
         values.extend(skip.iter().cloned());
         let _ = write!(query, " AND id NOT IN ({placeholders})");
     }
@@ -2404,6 +2729,35 @@ fn namespace_used_bytes(conn: &Connection, namespace: &str) -> io::Result<i64> {
     .optional()
     .map_err(sql)
     .map(|used| used.unwrap_or(0))
+}
+
+/// Accounting rows owned by one instance, with public namespace names.
+/// Named instances store `name\0namespace`; legacy `default` rows have no
+/// instance prefix at all.
+fn accounting_for_instance(conn: &Connection, instance: &str) -> io::Result<Vec<(String, i64)>> {
+    let mut stmt = conn
+        .prepare("SELECT namespace, used_bytes FROM accounting ORDER BY namespace")
+        .map_err(sql)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(sql)?;
+    let all = rows.collect::<Result<Vec<_>, _>>().map_err(sql)?;
+    Ok(if instance == "default" {
+        all.into_iter()
+            .filter(|(namespace, _)| !namespace.contains('\u{0}'))
+            .collect()
+    } else {
+        let prefix = format!("{instance}\u{0}");
+        all.into_iter()
+            .filter_map(|(namespace, used)| {
+                namespace
+                    .strip_prefix(&prefix)
+                    .map(|public| (public.to_owned(), used))
+            })
+            .collect()
+    })
 }
 
 /// The accounted bytes of every namespace, sorted by name (v1.2 workstream
@@ -2459,6 +2813,45 @@ fn total_used_bytes(conn: &Connection) -> io::Result<i64> {
 #[cfg(test)]
 fn entry_id(key: &str) -> String {
     entry_id_in("", key)
+}
+
+/// Namespace key in the shared index. The legacy instance keeps v1.2 values
+/// so existing rows and accounting stay reachable; every other instance gets
+/// a prefixed key that cannot collide with another instance's namespace.
+fn scoped_namespace(instance: &str, namespace: &str) -> String {
+    if instance == "default" {
+        namespace.to_owned()
+    } else {
+        format!("{instance}\u{0}{namespace}")
+    }
+}
+
+/// Strip the internal instance prefix before a namespace leaves the storage
+/// layer (quota rules and the cluster wire speak public namespace names).
+fn unscoped_namespace(raw: &str) -> String {
+    raw.split_once('\u{0}')
+        .map_or_else(|| raw.to_owned(), |(_, namespace)| namespace.to_owned())
+}
+
+/// Instance-aware id. `default` preserves the v1.1/v1.2 derivation verbatim;
+/// named instances hash the instance prefix into the id so the same namespace
+/// and key in two instances are two distinct rows in one control DB.
+fn entry_id_in_instance(instance: &str, namespace: &str, key: &str) -> String {
+    if instance == "default" {
+        entry_id_in(namespace, key)
+    } else {
+        let scoped = scoped_namespace(instance, namespace);
+        let mut hasher = Sha256::new();
+        hasher.update(scoped.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(key.as_bytes());
+        let digest = hasher.finalize();
+        let mut id = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            let _ = write!(id, "{byte:02x}");
+        }
+        id
+    }
 }
 
 /// The namespaced form of [`entry_id`].
@@ -6305,5 +6698,248 @@ mod storage_fs {
             at_rest_invariant(&storage),
             "accounting rests on the invariant after both writes"
         );
+    }
+
+    /// v1.3: two instances sharing one control DB must not collide on the
+    /// same namespace and key.
+    #[tokio::test]
+    async fn named_instances_are_isolated_in_one_control_db() {
+        use crate::storage::blob::FsBlobStore;
+
+        let dir = TestDir::new();
+        let db = dir.path().join("control.db");
+        let a = FsStorage::open_instance_with_store(
+            dir.path().join("payload-a"),
+            &db,
+            None,
+            Arc::new(FsBlobStore),
+            String::from("a"),
+        )
+        .expect("instance a");
+        let b = FsStorage::open_instance_with_store(
+            dir.path().join("payload-b"),
+            &db,
+            None,
+            Arc::new(FsBlobStore),
+            String::from("b"),
+        )
+        .expect("instance b");
+
+        a.put_stream("k", bytes(b"from-a")).await.expect("put a");
+        a.finalize("k").await.expect("finalize a");
+        b.put_stream("k", bytes(b"from-b")).await.expect("put b");
+        b.finalize("k").await.expect("finalize b");
+
+        assert_eq!(
+            read_all(a.get_range("k", 0..6).await.expect("read a")).await,
+            b"from-a"
+        );
+        assert_eq!(
+            read_all(b.get_range("k", 0..6).await.expect("read b")).await,
+            b"from-b"
+        );
+
+        // Shared-index reads must not leak across the instance boundary.
+        assert_eq!(a.list().await.expect("list a").len(), 1);
+        assert_eq!(b.list().await.expect("list b").len(), 1);
+        assert_eq!(a.verify_all().expect("verify a").len(), 1);
+        assert_eq!(b.verify_all().expect("verify b").len(), 1);
+
+        // A named namespace on instance a must be visible to instance-local
+        // eviction accounting, and never to instance b.
+        let tenant = a.scoped("acme|repo");
+        tenant
+            .put_stream("k", bytes(b"tenant"))
+            .await
+            .expect("put tenant");
+        tenant.finalize("k").await.expect("finalize tenant");
+        let usage_a = a.instance_usage_by_namespace().await.expect("usage a");
+        assert!(
+            usage_a
+                .iter()
+                .any(|(namespace, _)| namespace == "acme|repo"),
+            "named namespaces must be counted: {usage_a:?}"
+        );
+        assert_eq!(a.list().await.expect("list a after tenant").len(), 1);
+        assert_eq!(
+            a.scoped("acme|repo")
+                .list()
+                .await
+                .expect("list tenant")
+                .len(),
+            1
+        );
+        assert_eq!(b.list().await.expect("list b after tenant").len(), 1);
+        let usage_b = b.instance_usage_by_namespace().await.expect("usage b");
+        assert!(
+            usage_b
+                .iter()
+                .all(|(namespace, _)| namespace != "acme|repo"),
+            "instance b must not see a's tenant namespace"
+        );
+
+        let expiry = u64::try_from(unix_now() + 3600).expect("expiry");
+        a.reserve("r", "shared", "2", expiry)
+            .await
+            .expect("reserve in a");
+        assert!(
+            a.reservation_exists("shared", 0)
+                .await
+                .expect("a reservation")
+        );
+        assert!(
+            !b.reservation_exists("shared", 0)
+                .await
+                .expect("b reservation")
+        );
+    }
+
+    /// v1.3: `cluster status` reads these through `used_bytes_sync` and
+    /// `dedup_stats`, so a shared control DB must not make two instances show
+    /// the same (global) numbers.
+    #[tokio::test]
+    async fn instance_status_stats_are_scoped_to_their_owner() {
+        use crate::storage::blob::FsBlobStore;
+
+        let dir = TestDir::new();
+        let db = dir.path().join("control.db");
+        let params = Some(CdcParams::new(4096));
+        let a = FsStorage::open_instance_with_store(
+            dir.path().join("payload-a"),
+            &db,
+            params,
+            Arc::new(FsBlobStore),
+            String::from("a"),
+        )
+        .expect("instance a");
+        let b = FsStorage::open_instance_with_store(
+            dir.path().join("payload-b"),
+            &db,
+            params,
+            Arc::new(FsBlobStore),
+            String::from("b"),
+        )
+        .expect("instance b");
+
+        let payload_a: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+        let payload_b: Vec<u8> = (0..4_000).map(|i| (i % 239) as u8).collect();
+        a.put_stream("k", bytes(&payload_a)).await.expect("put a");
+        a.finalize("k").await.expect("finalize a");
+        b.put_stream("k", bytes(&payload_b)).await.expect("put b");
+        b.finalize("k").await.expect("finalize b");
+
+        assert_eq!(StorageBackend::used_bytes_sync(&a), 20_000);
+        assert_eq!(StorageBackend::used_bytes_sync(&b), 4_000);
+        let (logical_a, unique_a, saved_a) = StorageBackend::dedup_stats(&a);
+        let (logical_b, unique_b, saved_b) = StorageBackend::dedup_stats(&b);
+        assert_eq!(logical_a, 20_000, "instance a's logical bytes only");
+        assert_eq!(logical_b, 4_000, "instance b's logical bytes only");
+        assert!(unique_a > 0 && saved_a == logical_a - unique_a);
+        assert!(unique_b > 0 && saved_b == logical_b - unique_b);
+    }
+
+    /// A chunk row is shared by content hash across instances even though it
+    /// records only its first owner's namespace. A sweep from either instance
+    /// must keep the other's chunk file: the known set cannot be scoped.
+    #[tokio::test]
+    async fn a_shared_chunk_row_keeps_both_instances_chunk_files() {
+        use crate::storage::blob::FsBlobStore;
+
+        let dir = TestDir::new();
+        let db = dir.path().join("control.db");
+        let open = |name: &str, root: &str| {
+            FsStorage::open_instance_with_store(
+                dir.path().join(root),
+                &db,
+                Some(CdcParams::new(4096)),
+                Arc::new(FsBlobStore),
+                String::from(name),
+            )
+            .expect("instance")
+        };
+        let b = open("b", "payload-b");
+        let a = open("a", "payload-a");
+        let payload: Vec<u8> = (0..8_000).map(|i| (i % 251) as u8).collect();
+
+        // b owns the row (its namespace is recorded first); a adds a ref.
+        b.put_stream("k", bytes(&payload)).await.expect("put b");
+        b.finalize("k").await.expect("finalize b");
+        a.put_stream("k", bytes(&payload)).await.expect("put a");
+        a.finalize("k").await.expect("finalize a");
+
+        let rows = chunk_rows(&a);
+        assert!(!rows.is_empty(), "shared content-addressed chunk rows");
+        assert!(
+            rows.iter().all(|row| row.2 >= 2),
+            "each chunk gains one ref per entry: {rows:?}"
+        );
+        let id = &rows[0].0;
+        assert!(
+            dir.path()
+                .join("payload-a/chunks")
+                .join(format!("{id}.chunk"))
+                .is_file()
+        );
+        assert!(
+            dir.path()
+                .join("payload-b/chunks")
+                .join(format!("{id}.chunk"))
+                .is_file()
+        );
+
+        a.sweep_orphan_chunks(u64::MAX).await.expect("sweep a");
+        assert!(
+            dir.path()
+                .join("payload-a/chunks")
+                .join(format!("{id}.chunk"))
+                .is_file(),
+            "a must keep its chunk file while the shared row is live"
+        );
+        assert_eq!(
+            read_all(a.get_range("k", 0..8_000).await.expect("read a")).await,
+            payload
+        );
+        b.sweep_orphan_chunks(u64::MAX).await.expect("sweep b");
+        assert_eq!(
+            read_all(b.get_range("k", 0..8_000).await.expect("read b")).await,
+            payload
+        );
+    }
+
+    /// v1.3: a remote blob store publishes after the index commit, fetches
+    /// only requested ranges into the local cache, and is told to delete.
+    #[tokio::test]
+    async fn remote_blob_store_hooks_drive_the_whole_payload_lifecycle() {
+        use crate::storage::blob::test_support::RecordingBlobStore;
+
+        let dir = TestDir::new();
+        let store = Arc::new(RecordingBlobStore::default());
+        *store.bytes.lock().expect("poisoned") = b"hello remote".to_vec();
+        let storage = FsStorage::open_with_store(
+            dir.path().join("payload"),
+            dir.path().join("control.db"),
+            None,
+            store.clone(),
+        )
+        .expect("open");
+        assert!(!storage.capabilities().chunked);
+        assert!(storage.capabilities().ranged);
+
+        storage
+            .put_stream("k", bytes(b"hello remote"))
+            .await
+            .expect("put");
+        storage.finalize("k").await.expect("finalize");
+        assert_eq!(store.published.lock().expect("poisoned").len(), 1);
+
+        let data = read_all(storage.get_range("k", 0..5).await.expect("read")).await;
+        assert_eq!(data, b"hello");
+        assert_eq!(
+            store.fetched.lock().expect("poisoned").as_slice(),
+            &[(storage.entry_id_for("k"), 0, 5)]
+        );
+
+        storage.delete("k").await.expect("delete");
+        assert_eq!(store.removed.lock().expect("poisoned").len(), 1);
     }
 }

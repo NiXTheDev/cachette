@@ -31,7 +31,9 @@
 //!   `GET /_internal/peers/find?key=&version=` concurrently, under a hard
 //!   [`FANOUT_TIMEOUT`] budget, and returns the owners that hold a match. A
 //!   peer that is dead (unreachable, TLS error, timeout) simply contributes no
-//!   hit — the caller treats it as a plain miss (never a hang).
+//!   hit — the caller treats it as a plain miss (never a hang). Self is
+//!   excluded from the fan-out, so callers must check local storage before
+//!   calling `find`; otherwise an entry published locally looks like a miss.
 //! * [`ClusterRelay::v2_reserve`] stages a v2 reservation on the chosen owner B
 //!   so the runner's direct upload to B succeeds; the A-minted capability URLs
 //!   then point at B's runner-visible base (its configured `external_url`, else
@@ -785,16 +787,19 @@ impl ClusterRelay {
     }
 
     fn session(&self, client_cache_id: &str) -> Option<RelaySession> {
-        let session = lock(&self.sessions).get(client_cache_id).cloned()?;
-        // RAM-light: a relayed session older than the reservation TTL is dead
-        // (the owner's reaper has reclaimed its reservation), so drop it lazily
-        // on access rather than scanning the whole map.
+        // Check the TTL and clone under one lock: two concurrent callers must
+        // not both see a live session and then race a mark_committed with the
+        // lazy removal below.
+        let mut sessions = lock(&self.sessions);
         let ttl = Duration::from_secs(self.reservation_ttl_seconds.max(1));
-        if session.created_at.elapsed() >= ttl {
-            lock(&self.sessions).remove(client_cache_id);
+        let expired = sessions
+            .get(client_cache_id)
+            .is_some_and(|session| session.created_at.elapsed() >= ttl);
+        if expired {
+            sessions.remove(client_cache_id);
             return None;
         }
-        Some(session)
+        sessions.get(client_cache_id).cloned()
     }
 
     fn session_target(
@@ -1125,6 +1130,12 @@ impl<V> BoundedMap<V> {
     }
 
     fn remove(&mut self, key: &str) -> Option<V> {
+        // The FIFO queue is a hint for eviction, not an index into `inner`.
+        // Leaving a removed key in it makes `order` grow once per session for
+        // the life of the process: at capacity, remove+insert never trips the
+        // `len > capacity` eviction loop that would have popped the stale
+        // entry. Purge it here so both structures stay bounded.
+        self.order.retain(|queued| queued != key);
         self.inner.remove(key)
     }
 }
@@ -1218,6 +1229,7 @@ mod tests {
             healthy: true,
             draining: false,
             last_hello: 1,
+            source: crate::cluster::PeerSource::Seed,
         }
     }
 
@@ -1272,6 +1284,28 @@ mod tests {
         assert_eq!(map.inner.len(), 2);
         assert_eq!(map.get("a"), Some(&2), "value is overwritten in place");
         assert_eq!(map.get("b"), Some(&3));
+    }
+
+    #[test]
+    fn bounded_map_remove_purges_the_fifo_queue() {
+        let mut map: BoundedMap<u64> = BoundedMap::new(3);
+        for index in 0..3 {
+            map.insert(format!("key-{index}"), index);
+        }
+        // Steady-state churn at capacity: each remove+insert used to leave one
+        // stale queue entry behind without ever tripping the eviction loop.
+        for index in 3..100_u64 {
+            let key = format!("key-{}", index - 3);
+            assert_eq!(map.remove(&key), Some(index - 3));
+            map.insert(format!("key-{index}"), index);
+            assert!(
+                map.order.len() <= map.capacity,
+                "order grew to {} at iteration {index}",
+                map.order.len()
+            );
+        }
+        assert_eq!(map.inner.len(), 3);
+        assert_eq!(map.order.len(), 3);
     }
 
     #[test]

@@ -16,4 +16,5 @@ pub mod ops;
 pub mod routes;
 pub mod state;
 pub mod storage;
+pub mod table;
 pub mod tls;

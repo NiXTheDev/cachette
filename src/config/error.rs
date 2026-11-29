@@ -88,6 +88,16 @@ pub enum ConfigError {
     #[error("auth.secret must be at least 16 characters (got {len})")]
     ShortSecret { len: usize },
 
+    /// A secret was configured both inline and via its `_file` variant. The
+    /// two are mutually exclusive so the effective credential is never a
+    /// surprise.
+    #[error("set exactly one of {key} and {key}_file (both are configured)")]
+    SecretXor { key: String },
+
+    /// A `_file` secret path could not be read.
+    #[error("cannot read secret file {path}: {msg}")]
+    SecretFile { path: String, msg: String },
+
     /// `[auth.oidc] enabled without a required list, pin or CA bundle.
     #[error(
         "storage.namespaces key {key:?} must have the form \"<forge>|<tenant>\" with both halves non-empty"
@@ -170,6 +180,36 @@ pub enum ConfigError {
          auth.mode = \"bearer\""
     )]
     HmacInMultiTenant { mode: &'static str },
+
+    /// v1.3: duplicate or empty `[[storage.instances]]` name.
+    #[error("storage.instances names must be non-empty and unique (duplicate or empty: {name:?})")]
+    StorageInstanceName { name: String },
+
+    /// v1.3: a `[storage.routes]` target that is not a configured instance.
+    #[error("storage.routes target {target:?} is not a configured storage instance")]
+    StorageRouteTarget { target: String },
+
+    /// v1.3: an instance-scope quota naming an unknown instance.
+    #[error(
+        "[[quota]] scope = \"instance\" target {target:?} is not a configured storage instance"
+    )]
+    QuotaInstanceTarget { target: String },
+
+    /// v1.3: a `[[quota]]` limit is not a positive bytesize.
+    #[error(
+        "invalid [[quota]] limit for {target:?}: {limit:?} (expected a bytesize such as \"20GiB\")"
+    )]
+    QuotaRuleLimit { target: String, limit: String },
+
+    /// v1.3: an `[auth.<forge>]` block has no credential plane.
+    #[error(
+        "auth.forge.{forge:?} needs at least one of hmac_secret, runtime_secret or oidc_issuer"
+    )]
+    ForgeEmpty { forge: String },
+
+    /// v1.3: `oidc_*` keys without the issuer they belong to.
+    #[error("auth.forge.{forge:?} sets oidc_* keys but has no oidc_issuer")]
+    ForgeOidcIssuerMissing { forge: String },
 
     /// A `serde_json` failure while rendering `--print-config` output.
     /// Effectively unreachable; kept so rendering never panics.

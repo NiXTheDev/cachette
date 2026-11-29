@@ -54,7 +54,7 @@ fn hello_body(node_id: &str, fingerprint: &str) -> Request<Body> {
         .method("POST")
         .uri("/_internal/peers/hello")
         .header("content-type", "application/json")
-        .header("x-cachette-peer-protocol", "2")
+        .header("x-cachette-peer-protocol", "3")
         .body(Body::from(
             json!({ "node_id": node_id, "fingerprint": fingerprint }).to_string(),
         ))
@@ -65,7 +65,7 @@ fn get_peers() -> Request<Body> {
     Request::builder()
         .method("GET")
         .uri("/_internal/peers")
-        .header("x-cachette-peer-protocol", "2")
+        .header("x-cachette-peer-protocol", "3")
         .body(Body::empty())
         .expect("request")
 }
@@ -75,7 +75,7 @@ fn heartbeat_body(node_id: &str, used: u64, total: u64, ts: i64) -> Request<Body
         .method("POST")
         .uri("/_internal/peers/heartbeat")
         .header("content-type", "application/json")
-        .header("x-cachette-peer-protocol", "2")
+        .header("x-cachette-peer-protocol", "3")
         .body(Body::from(
             json!({
                 "node_id": node_id,
@@ -202,7 +202,7 @@ async fn hello_without_a_body_still_identifies_via_the_cert() {
     let request = Request::builder()
         .method("POST")
         .uri("/_internal/peers/hello")
-        .header("x-cachette-peer-protocol", "2")
+        .header("x-cachette-peer-protocol", "3")
         .body(Body::empty())
         .expect("request");
     let response = routes::router(state.clone())
@@ -323,7 +323,7 @@ async fn heartbeat_advertises_draining_through_the_router() {
         .method("POST")
         .uri("/_internal/peers/heartbeat")
         .header("content-type", "application/json")
-        .header("x-cachette-peer-protocol", "2")
+        .header("x-cachette-peer-protocol", "3")
         .body(Body::from(
             json!({
                 "node_id": "node-b",
@@ -391,9 +391,17 @@ fn sweep_timeouts_marks_stale_peers_and_spares_fresh_and_seed_records() {
     table.observe_discovered("node-b", "FBBB", "127.0.0.1:9001", 100);
     table.observe_addr("127.0.0.1:9009");
 
-    assert_eq!(table.sweep_timeouts(114, 15), 0, "age 14 < timeout 15");
-    assert_eq!(table.sweep_timeouts(115, 15), 1, "age 15 >= timeout 15");
-    assert_eq!(table.sweep_timeouts(300, 15), 0, "not recounted");
+    assert_eq!(
+        table.sweep_timeouts(114, 15).len(),
+        0,
+        "age 14 < timeout 15"
+    );
+    assert_eq!(
+        table.sweep_timeouts(115, 15),
+        vec!["node-b"],
+        "age 15 >= timeout 15"
+    );
+    assert_eq!(table.sweep_timeouts(300, 15).len(), 0, "not recounted");
 
     let peers = table.snapshot();
     let stale = peers
@@ -426,7 +434,7 @@ async fn a_restarted_peer_is_healthy_again_after_its_next_heartbeat() {
         .peer_table
         .observe_discovered("node-b", "FBBB", "127.0.0.1:9001", 100);
     // C's heartbeats stop (killed): the sweep marks it unhealthy...
-    assert_eq!(state.peer_table.sweep_timeouts(10_000, 15), 1);
+    assert_eq!(state.peer_table.sweep_timeouts(10_000, 15).len(), 1);
     assert!(state.peer_table.healthy_sorted().is_empty());
 
     // ...then C restarts and heartbeats again — healthy within one interval.
@@ -460,6 +468,11 @@ async fn heartbeat_spawn_registers_the_own_node_immediately() {
         interval: Duration::from_secs(3600),
         timeout: Duration::from_secs(7200),
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        quota_state: Arc::new(std::sync::RwLock::new(Default::default())),
+        quotas: Arc::new(std::sync::RwLock::new(Arc::new(Default::default()))),
+        instances: Arc::new(std::sync::RwLock::new(
+            cachette::state::InstanceRegistry::default(),
+        )),
     });
     // Registration is synchronous, so the record exists before any tick runs.
     let peers = table.snapshot();

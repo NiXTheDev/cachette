@@ -102,11 +102,7 @@ async fn serve(server: &Identity, pinned: &[&Identity]) -> SocketAddr {
     state.peers = Arc::new(PeerPins::new(&seed, false));
     let section = ServerConfig {
         listen: String::from("127.0.0.1:0"),
-        external_url: None,
-        tls_cert: None,
-        tls_key: None,
-        max_chunk_bytes: 64 * 1024 * 1024,
-        drain_grace_seconds: 30,
+        ..ServerConfig::default()
     };
     let config = tls::server_config(&section, server).expect("TLS config builds");
     let listener = tls::bind("127.0.0.1:0", config).await.expect("binds");
@@ -209,7 +205,7 @@ async fn request(
         .expect("TLS handshake");
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
-         x-cachette-peer-protocol: 2\r\nContent-Length: 0\r\n\r\n"
+         x-cachette-peer-protocol: 3\r\nContent-Length: 0\r\n\r\n"
     );
     stream
         .write_all(head.as_bytes())

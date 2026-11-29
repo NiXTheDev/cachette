@@ -128,6 +128,7 @@ fn state_with(
     state.peers = Arc::new(PeerPins::new(&seed, false));
     state.storage = Some(storage.clone());
     state.set_auth(AuthPolicy {
+        forge_hmac_secrets: Vec::new(),
         mode: AuthMode::Bearer,
         secret: None,
         hmac_max_age_seconds: 600,
@@ -152,11 +153,7 @@ fn state_with(
 async fn serve(state: AppState, identity: &Identity) -> (SocketAddr, JoinHandle<()>) {
     let section = ServerConfig {
         listen: String::from("127.0.0.1:0"),
-        external_url: None,
-        tls_cert: None,
-        tls_key: None,
-        max_chunk_bytes: 64 * 1024 * 1024,
-        drain_grace_seconds: 30,
+        ..ServerConfig::default()
     };
     let config = tls::server_config(&section, identity).expect("TLS config builds");
     let listener = tls::bind("127.0.0.1:0", config).await.expect("binds");
@@ -208,7 +205,7 @@ async fn http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, String) {
-    http_ex(addr, config, method, path, headers, body, Some("2")).await
+    http_ex(addr, config, method, path, headers, body, Some("3")).await
 }
 
 /// Same exchange, but lets a test omit or override the wire-version header

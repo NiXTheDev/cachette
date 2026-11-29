@@ -27,7 +27,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::HttpBody;
 use axum::extract::{ConnectInfo, Query, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, Uri, header, request::Parts};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, request::Parts};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -72,7 +72,10 @@ pub fn router(state: AppState) -> Router {
     let admin_routes = Router::new()
         .route("/_internal/register", post(register_token))
         .route("/_internal/revoke", post(revoke_token))
-        .route("/_internal/cluster", get(cluster_status));
+        .route("/_internal/cluster", get(cluster_status))
+        .route("/_internal/cluster/peers/add", post(peer_add))
+        .route("/_internal/cluster/peers/remove", post(peer_remove))
+        .route("/_internal/cluster/peers/edit", post(peer_edit));
     let v1_routes = Router::new()
         .route("/_apis/artifactcache/cache", get(v1::find))
         .route("/_apis/artifactcache/caches", post(v1::reserve))
@@ -358,6 +361,7 @@ async fn peer_heartbeat(State(state): State<AppState>, request: Request) -> Resp
         now as u64,
         beat.draining,
     );
+    state.observe_quota(&node_id, beat.quota_rules, beat.usage);
     Json(serde_json::json!({ "accepted": true })).into_response()
 }
 
@@ -372,6 +376,11 @@ async fn peer_list(State(state): State<AppState>) -> Json<serde_json::Value> {
         .map(|peer| {
             serde_json::json!({
                 "node_id": peer.node_id,
+                "name": if peer.node_id.is_empty() {
+                    peer.fingerprint.clone()
+                } else {
+                    peer.node_id.clone()
+                },
                 "fingerprint": peer.fingerprint,
                 "addr": peer.addr,
                 "used_bytes": peer.used_bytes,
@@ -413,6 +422,12 @@ struct HeartbeatBody {
     /// authoritative, this is defense in depth.
     #[serde(default)]
     protocol_version: Option<u32>,
+    /// v1.3 quota votes `(scope, target, limit)`; absent = abstain.
+    #[serde(default)]
+    quota_rules: Vec<crate::cluster::quota::RuleVote>,
+    /// v1.3 usage reports `(instance, namespace, bytes)`.
+    #[serde(default)]
+    usage: Vec<crate::cluster::quota::UsageReport>,
     ts: i64,
 }
 
@@ -472,6 +487,81 @@ async fn revoke_token(
 /// status` (plan task 46). Admin-gated exactly like the token routes (Bearer
 /// `auth.secret`, or loopback-only when `[cluster] enabled` is false). It reads
 /// the in-memory peer table, so it never touches the (locked) data directory.
+fn admin_bearer(state: &AppState, headers: &HeaderMap) -> bool {
+    let policy = state.auth();
+    match (policy.secret.as_deref(), auth::bearer_token(headers)) {
+        (Some(secret), Some(token)) => auth::constant_time_eq(token.as_bytes(), secret.as_bytes()),
+        _ => false,
+    }
+}
+
+fn json_string(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .filter(|value| !value.is_empty())
+}
+
+async fn peer_add(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if !admin_bearer(&state, &headers) {
+        return ApiError::Unauthorized(String::from("authentication required")).into_response();
+    }
+    let Some(addr) = json_string(&body, "addr") else {
+        return ApiError::BadRequest(String::from("addr is required")).into_response();
+    };
+    let node_id = json_string(&body, "node_id").unwrap_or_default();
+    let fingerprint = json_string(&body, "fingerprint").unwrap_or_default();
+    let now = u64::try_from(crate::auth::now_secs()).unwrap_or(0);
+    if node_id.is_empty() || fingerprint.is_empty() {
+        state.peer_table.observe_addr(&addr);
+    } else {
+        state
+            .peer_table
+            .observe_discovered(&node_id, &fingerprint, &addr, now);
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn peer_remove(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if !admin_bearer(&state, &headers) {
+        return ApiError::Unauthorized(String::from("authentication required")).into_response();
+    }
+    let Some(key) = json_string(&body, "peer") else {
+        return ApiError::BadRequest(String::from("peer is required")).into_response();
+    };
+    let removed = state.peer_table.remove(&key);
+    Json(serde_json::json!({ "ok": removed })).into_response()
+}
+
+async fn peer_edit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if !admin_bearer(&state, &headers) {
+        return ApiError::Unauthorized(String::from("authentication required")).into_response();
+    }
+    let Some(key) = json_string(&body, "peer") else {
+        return ApiError::BadRequest(String::from("peer is required")).into_response();
+    };
+    let ok = state.peer_table.edit(
+        &key,
+        json_string(&body, "addr"),
+        json_string(&body, "node_id"),
+        json_string(&body, "fingerprint"),
+    );
+    Json(serde_json::json!({ "ok": ok })).into_response()
+}
+
 async fn cluster_status(State(state): State<AppState>, request: Request) -> Response {
     if !admin_authorized(&state, &request) {
         return ApiError::Unauthorized(String::from("authentication required")).into_response();
@@ -481,8 +571,24 @@ async fn cluster_status(State(state): State<AppState>, request: Request) -> Resp
         .snapshot()
         .into_iter()
         .map(|peer| {
+            // `state.node_id` is this node's SPKI fingerprint (set at boot), so
+            // the fingerprint is the authoritative self check. Node labels are
+            // client-supplied and can collide; never let one claim `self`.
+            let is_self = !peer.fingerprint.is_empty() && peer.fingerprint == state.node_id;
+            let source = if is_self {
+                "self"
+            } else {
+                peer.source.as_str()
+            };
             serde_json::json!({
                 "node_id": peer.node_id,
+                "name": if is_self {
+                    state.node_name.clone()
+                } else if peer.node_id.is_empty() {
+                    peer.fingerprint.clone()
+                } else {
+                    peer.node_id.clone()
+                },
                 "fingerprint": peer.fingerprint,
                 "addr": peer.addr,
                 "healthy": peer.healthy,
@@ -490,12 +596,43 @@ async fn cluster_status(State(state): State<AppState>, request: Request) -> Resp
                 "used_bytes": peer.used_bytes,
                 "total_bytes": peer.total_bytes,
                 "draining": peer.draining,
+                "source": source,
             })
         })
         .collect();
+    // Aggregate the cluster-wide dedup figures from the per-instance rows.
+    // Taking them from `state.storage` (the default instance) made the top-level
+    // numbers disagree with the table and silently ignore named instances.
+    let (mut logical, mut unique, mut saved) = (0u64, 0u64, 0u64);
+    let instances = {
+        let registry = state
+            .instances
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows = Vec::new();
+        for name in registry.names() {
+            let backend = registry.get(&name);
+            let used = backend.as_ref().map_or(0, |b| b.used_bytes_sync());
+            let (instance_logical, instance_unique, instance_saved) =
+                backend.as_ref().map_or((0, 0, 0), |b| b.dedup_stats());
+            logical = logical.saturating_add(instance_logical);
+            unique = unique.saturating_add(instance_unique);
+            saved = saved.saturating_add(instance_saved);
+            rows.push(serde_json::json!({
+                "name": name,
+                "used": used,
+                "logical": instance_logical,
+                "unique": instance_unique,
+                "saved": instance_saved,
+            }));
+        }
+        rows
+    };
     let cluster_enabled = state.auth().cluster_enabled;
     Json(serde_json::json!({
         "node_id": state.node_id,
+        "dedup": { "logical": logical, "unique": unique, "saved": saved },
+        "instances": instances,
         "cluster_enabled": cluster_enabled,
         "peers": peers,
     }))

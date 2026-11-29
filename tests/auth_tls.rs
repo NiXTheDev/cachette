@@ -245,11 +245,9 @@ async fn start_server(root: &Path, mode: AuthMode, pki: &Pki, peers: PeerPins) -
     .expect("server identity");
     let section = ServerConfig {
         listen: String::from("127.0.0.1:0"),
-        external_url: None,
         tls_cert: Some(root.join("server.crt")),
         tls_key: Some(root.join("server.key")),
-        max_chunk_bytes: 64 * 1024 * 1024,
-        drain_grace_seconds: 30,
+        ..ServerConfig::default()
     };
     let config = tls::server_config(&section, &identity).expect("TLS config builds");
     let listener = tls::bind("127.0.0.1:0", config).await.expect("binds");
@@ -260,6 +258,7 @@ async fn start_server(root: &Path, mode: AuthMode, pki: &Pki, peers: PeerPins) -
     state.tokens =
         Arc::new(TokenStore::open(&root.join("auth.sqlite3")).expect("token store opens"));
     state.set_auth(AuthPolicy {
+        forge_hmac_secrets: Vec::new(),
         mode,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
@@ -295,7 +294,7 @@ async fn request(
         .expect("TLS handshake");
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
-         x-cachette-peer-protocol: 2\r\nContent-Length: 0\r\n"
+         x-cachette-peer-protocol: 3\r\nContent-Length: 0\r\n"
     );
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));

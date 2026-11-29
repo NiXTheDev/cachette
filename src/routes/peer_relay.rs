@@ -94,6 +94,20 @@ pub(crate) async fn reserve(
         );
         return ApiError::Unavailable(String::from("insufficient capacity")).into_response();
     }
+    // v1.3: the instance-scoped soft cluster budget uses summed peer usage
+    // with a staleness margin. Refuse before staging when it is exhausted —
+    // the same 503 path as local capacity, so A can retry another owner.
+    if let Some(left) = state.cluster_budget_left(&body.namespace) {
+        let needed = body.size.unwrap_or(1);
+        if left < needed {
+            tracing::debug!(
+                left,
+                needed,
+                "peer reserve: cluster instance budget exhausted"
+            );
+            return ApiError::Unavailable(String::from("insufficient capacity")).into_response();
+        }
+    }
     // v1.2 workstream F (`docs/shared-cache.md` §5/§8): the peer mirror of the
     // v1 reserve clamp — a tenant sees its namespace quota remaining, never
     // widened past the global `max_size` window.
@@ -114,6 +128,10 @@ pub(crate) async fn reserve(
             }
         }
         None => limits.max_size.saturating_sub(used),
+    };
+    let cache_size = match state.cluster_budget_left(&body.namespace) {
+        Some(left) => cache_size.min(left),
+        None => cache_size,
     };
     let cache_id = super::v1::generate_cache_id(&key, &body.version);
     let cache_id_key = cache_id.to_string();
@@ -361,6 +379,17 @@ pub(crate) async fn v2_reserve(
     let capacity = Capacity::resolve(limits.min_free, limits.max_size, state.capacity_total, used);
     if !capacity.admits(body.size) {
         return ApiError::Unavailable(String::from("insufficient capacity")).into_response();
+    }
+    if let Some(left) = state.cluster_budget_left(&body.namespace) {
+        let needed = body.size.unwrap_or(1);
+        if left < needed {
+            tracing::debug!(
+                left,
+                needed,
+                "peer v2 reserve: cluster instance budget exhausted"
+            );
+            return ApiError::Unavailable(String::from("insufficient capacity")).into_response();
+        }
     }
     let expires_at = now_unix.saturating_add(limits.reservation_ttl_seconds);
     if let Err(err) = storage

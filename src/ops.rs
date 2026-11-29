@@ -12,8 +12,11 @@
 //! the SQLite file: SQLite already serialises its own writers across processes,
 //! but it cannot tell an operator "a server is running here"; the lock file can.
 
+pub mod migrate;
+
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,13 +29,15 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::cli::{
-    CacheCommand, ClusterCommand, Command, IdentityCommand, MintKind, Scope, TokenCommand,
+    CacheCommand, ClusterCommand, Command, ConfigCommand, DoctorCommand, IdentityCommand, MintKind,
+    Scope, StateCommand, TokenCommand,
 };
 use crate::config::{Config, split_host_port};
 use crate::identity::Identity;
 use crate::storage::StorageBackend;
 use crate::storage::eviction::{Capacity, Reaper};
 use crate::storage::fs::{EntryHealth, FsStorage};
+use crate::table::{self, Cell, Row, SortKey, Table};
 
 /// Lock file name inside the data directory.
 const LOCK_FILE: &str = ".cachette.lock";
@@ -122,13 +127,103 @@ impl Drop for DataDirLock {
 pub fn run(command: &Command, config: &Config) -> Result<i32, Box<dyn Error>> {
     match command {
         Command::Identity { action } => identity(action.as_ref(), config),
-        Command::Verify => block_on(verify(config)),
-        Command::Cache { action } => block_on(cache(action, config)),
-        Command::Gc => block_on(gc(config)),
-        Command::Doctor => block_on(doctor(config)),
+        Command::Verify { storage } => block_on(verify(config, storage.as_deref())),
+        Command::Cache { action, storage } => block_on(cache(action, config, storage.as_deref())),
+        Command::Gc { storage } => block_on(gc(config, storage.as_deref())),
+        Command::Doctor { action } => match action {
+            None => block_on(doctor(config)),
+            Some(DoctorCommand::Migrate {
+                file,
+                let_me_edit,
+                ack_caution,
+                confirm,
+            }) => locked_migrate(config, || {
+                block_on(migrate::full(
+                    file,
+                    *let_me_edit,
+                    *ack_caution,
+                    confirm,
+                    config,
+                ))
+            }),
+            Some(DoctorCommand::MigrateConfig {
+                file,
+                write,
+                ack_caution,
+            }) => block_on(migrate::config_only(file, *write, *ack_caution)),
+        },
+        Command::State { action } => match action {
+            StateCommand::Migrate { from, to, confirm } => locked_migrate(config, || {
+                block_on(migrate::state_copy(from, to, confirm.as_deref()))
+            }),
+            StateCommand::Restore { archive, to, force } => locked_migrate(config, || {
+                block_on(migrate::state_restore(archive, to, *force))
+            }),
+            StateCommand::Layout { confirm } => locked_migrate(config, || {
+                block_on(migrate::layout(config, confirm.as_deref()))
+            }),
+            StateCommand::Retag {
+                retag,
+                file,
+                confirm,
+            } => locked_migrate(config, || {
+                block_on(migrate::retag(
+                    config,
+                    retag,
+                    file.as_deref(),
+                    confirm.as_deref(),
+                ))
+            }),
+            StateCommand::DeleteSource { backup, confirm } => locked_migrate(config, || {
+                block_on(migrate::delete_source(backup, confirm.as_deref()))
+            }),
+        },
+        Command::Config { action } => match action {
+            ConfigCommand::Example => {
+                print!("{}", crate::config::example::render_example());
+                Ok(0)
+            }
+        },
         Command::Token { action } => token(action, config),
-        Command::Cluster { action } => block_on(cluster_status(action, config)),
+        Command::Cluster { action } => block_on(cluster_command(action, config)),
     }
+}
+
+/// Open the named storage instance (default: `default`) against the one
+/// control DB. All instances share the DB; only the payload root differs.
+fn open_named_storage(
+    config: &Config,
+    name: Option<&str>,
+    readonly: bool,
+) -> io::Result<FsStorage> {
+    let name = name.unwrap_or("default");
+    let instance = config
+        .storage
+        .instances
+        .iter()
+        .find(|instance| instance.name == name)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown storage instance {name:?}"),
+            )
+        })?;
+    let blob = crate::storage::blob::from_config(instance)?;
+    if readonly {
+        return FsStorage::open_readonly_instance_with_store(
+            &instance.path,
+            &config.data_path,
+            blob,
+            instance.name.clone(),
+        );
+    }
+    FsStorage::open_instance_with_store(
+        &instance.path,
+        &config.data_path,
+        None,
+        blob,
+        instance.name.clone(),
+    )
 }
 
 /// Build a small current-thread runtime for the async ops bodies (the server's
@@ -165,6 +260,20 @@ fn identity(action: Option<&IdentityCommand>, config: &Config) -> Result<i32, Bo
 
 /// Acquire the data-dir lock or return the exit code to use. The error is
 /// printed here so every caller gets the same clear message.
+/// Offline migration commands mutate or copy the live SQLite index. They must
+/// hold the same exclusive data-dir lock as `verify`/`cache`/`gc`, otherwise a
+/// running server can write mid-copy and leave torn accounting.
+fn locked_migrate(
+    config: &Config,
+    action: impl FnOnce() -> Result<i32, Box<dyn Error>>,
+) -> Result<i32, Box<dyn Error>> {
+    let _lock = match acquire(&config.state_dir()) {
+        Ok(lock) => lock,
+        Err(code) => return Ok(code),
+    };
+    action()
+}
+
 fn acquire(dir: &Path) -> Result<DataDirLock, i32> {
     DataDirLock::acquire(dir).map_err(|err| {
         eprintln!("cachette: {err}");
@@ -174,12 +283,9 @@ fn acquire(dir: &Path) -> Result<DataDirLock, i32> {
 
 /// `cachette verify` — recompute every published entry's digest (plan task 50)
 /// and report the ones that no longer match. Non-zero exit on any finding.
-async fn verify(config: &Config) -> Result<i32, Box<dyn Error>> {
-    let _lock = match acquire(&config.storage.fs.path) {
-        Ok(lock) => lock,
-        Err(code) => return Ok(code),
-    };
-    let storage = FsStorage::open(&config.storage.fs.path)?;
+async fn verify(config: &Config, storage_name: Option<&str>) -> Result<i32, Box<dyn Error>> {
+    // Read-only: WAL readers can inspect the live index while the server runs.
+    let storage = open_named_storage(config, storage_name, true)?;
     let reports = storage.verify_all()?;
     let mut bad = 0usize;
     for report in &reports {
@@ -223,12 +329,24 @@ fn health_label(health: &EntryHealth) -> String {
 
 /// `cachette cache list|prune` — inspect or selectively evict entries through
 /// the same storage path the server uses (plan task 46).
-async fn cache(action: &CacheCommand, config: &Config) -> Result<i32, Box<dyn Error>> {
-    let _lock = match acquire(&config.storage.fs.path) {
-        Ok(lock) => lock,
-        Err(code) => return Ok(code),
+async fn cache(
+    action: &CacheCommand,
+    config: &Config,
+    storage_name: Option<&str>,
+) -> Result<i32, Box<dyn Error>> {
+    // Listing and dry-run pruning only read the WAL snapshot, so they work
+    // while the server is running. Real pruning still needs the data-dir lock.
+    let readonly = matches!(action, CacheCommand::List { .. })
+        || matches!(action, CacheCommand::Prune { dry_run: true, .. });
+    let _lock = if readonly {
+        None
+    } else {
+        match acquire(&config.state_dir()) {
+            Ok(lock) => Some(lock),
+            Err(code) => return Ok(code),
+        }
     };
-    let storage = FsStorage::open(&config.storage.fs.path)?;
+    let storage = open_named_storage(config, storage_name, readonly)?;
     match action {
         CacheCommand::List { json } => {
             let entries = storage.list().await?;
@@ -309,12 +427,12 @@ struct EntryJson<'a> {
 
 /// `cachette gc` — one reservation-reaper + orphan-sweep pass (plan task 34's
 /// [`Reaper`]) then exit.
-async fn gc(config: &Config) -> Result<i32, Box<dyn Error>> {
-    let _lock = match acquire(&config.storage.fs.path) {
+async fn gc(config: &Config, storage_name: Option<&str>) -> Result<i32, Box<dyn Error>> {
+    let _lock = match acquire(&config.state_dir()) {
         Ok(lock) => lock,
         Err(code) => return Ok(code),
     };
-    let storage = FsStorage::open(&config.storage.fs.path)?;
+    let storage = open_named_storage(config, storage_name, false)?;
     let reaper = Reaper::new(Duration::from_secs(config.cache.reservation_ttl_seconds));
     let report = reaper.sweep_once(&storage).await?;
     println!("reservations_reaped: {}", report.reservations_reaped);
@@ -342,7 +460,7 @@ async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
     }
 
     // SQLite: `PRAGMA integrity_check` + accounted bytes (read-only queries).
-    let db = path.join("cachette.sqlite3");
+    let db = config.data_path.clone();
     match sqlite_report(&db) {
         Ok((true, used, true)) => println!("sqlite: ok ({} bytes accounted)", used),
         Ok((_, _, false)) => println!("sqlite: not initialized (created on first boot)"),
@@ -429,6 +547,34 @@ async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
         Err(err) => {
             failures += 1;
             println!("disk: cannot stat {}: {err}", path.display());
+        }
+    }
+
+    for instance in &config.storage.instances {
+        if !config.data_path.exists() {
+            println!(
+                "instance {}: not initialized (created on first boot)",
+                instance.name
+            );
+            continue;
+        }
+        match open_named_storage(config, Some(&instance.name), true) {
+            Ok(storage) => {
+                let used = storage.instance_used_bytes().await.unwrap_or(0);
+                let (logical, unique, saved) = storage.dedup_stats();
+                println!(
+                    "instance {}: {} used, CDC {} logical / {} unique / {} saved",
+                    instance.name,
+                    human_bytes(used),
+                    human_bytes(logical),
+                    human_bytes(unique),
+                    human_bytes(saved)
+                );
+            }
+            Err(err) => {
+                failures += 1;
+                println!("instance {}: cannot open index: {err}", instance.name);
+            }
         }
     }
 
@@ -560,26 +706,343 @@ fn mint_buildx_jwt(secret: &str, ttl_seconds: u64, now_unix: i64) -> Result<Stri
 /// `cachette cluster status [--watch]` — fetch the live member table from the
 /// running server's loopback admin endpoint (plan task 46). This is the one
 /// subcommand that requires a live server.
-async fn cluster_status(action: &ClusterCommand, config: &Config) -> Result<i32, Box<dyn Error>> {
-    let ClusterCommand::Status { watch } = action;
-    loop {
-        match fetch_cluster(config).await {
-            Ok(body) => print_member_table(&body),
+async fn cluster_command(action: &ClusterCommand, config: &Config) -> Result<i32, Box<dyn Error>> {
+    match action {
+        ClusterCommand::Status { sort, theme } => match fetch_cluster(config).await {
+            Ok(body) => {
+                print_status_table(
+                    &body,
+                    &table::Options {
+                        theme: theme.clone(),
+                        sort: sort.clone(),
+                    },
+                );
+                Ok(0)
+            }
             Err(err) => {
                 eprintln!("cachette: {err}");
-                return Ok(FAILED);
+                Ok(FAILED)
+            }
+        },
+        ClusterCommand::Peer { action } => cluster_peer(action, config).await,
+    }
+}
+
+async fn cluster_peer(
+    action: &crate::cli::PeerCommand,
+    config: &Config,
+) -> Result<i32, Box<dyn Error>> {
+    use crate::cli::PeerCommand;
+    let (path, body) = match action {
+        PeerCommand::List { watch } => {
+            let interval = match watch {
+                None => None,
+                Some(raw) => Some(Duration::from_secs(
+                    parse_duration(raw).map_err(invalid_input)?.max(1),
+                )),
+            };
+            loop {
+                match fetch_cluster(config).await {
+                    Ok(body) => print_member_table(&body),
+                    Err(err) => {
+                        eprintln!("cachette: {err}");
+                        return Ok(FAILED);
+                    }
+                }
+                let Some(interval) = interval else {
+                    return Ok(0);
+                };
+                tokio::time::sleep(interval).await;
             }
         }
-        if !*watch {
-            return Ok(0);
+        PeerCommand::Add { addr, node_id, fingerprint } => (
+            "/_internal/cluster/peers/add",
+            serde_json::json!({ "addr": addr, "node_id": node_id, "fingerprint": fingerprint }).to_string(),
+        ),
+        PeerCommand::Remove { peer } => (
+            "/_internal/cluster/peers/remove",
+            serde_json::json!({ "peer": peer }).to_string(),
+        ),
+        PeerCommand::Edit { peer, addr, node_id, fingerprint } => (
+            "/_internal/cluster/peers/edit",
+            serde_json::json!({ "peer": peer, "addr": addr, "node_id": node_id, "fingerprint": fingerprint }).to_string(),
+        ),
+    };
+    match admin_request(config, "POST", path, Some(body)).await {
+        Ok(body) => {
+            println!("{body}");
+            Ok(0)
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        Err(err) => {
+            eprintln!("cachette: {err}");
+            Ok(FAILED)
+        }
     }
+}
+
+fn json_u64(value: &serde_json::Value, key: &str) -> u64 {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+fn share_percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        part as f64 / whole as f64 * 100.0
+    }
+}
+
+fn print_status_table(body: &str, opts: &table::Options) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        println!("{body}");
+        return;
+    };
+
+    // Spend the terminal budget on identity first, then on the usage bar:
+    // 33 chars of fixed peer columns + 22 of borders/separators + 9 around
+    // the bar. This keeps the table inside COLUMNS while showing as much of
+    // the fingerprint as fits (16..32) and a readable bar (10..20 cells).
+    let width = table::terminal_width();
+    let id_chars = width.saturating_sub(76).clamp(8, 32);
+    let bar_width = width.saturating_sub(64 + id_chars).min(20);
+    // Decimals are a luxury: only spend columns on them on wide terminals.
+    let decimals = if width >= 140 {
+        2
+    } else if width >= 110 {
+        1
+    } else {
+        0
+    };
+    // Size style: `463.7GiB` -> `463.7GB` -> `469G`, in that order as the
+    // terminal narrows. The value always uses 1024-based steps.
+    let (size_style, size_decimals) = if width >= 110 {
+        (SizeStyle::Full, usize::from(width >= 140) + 1)
+    } else if width >= 80 {
+        (SizeStyle::Short, 1)
+    } else {
+        (SizeStyle::Terse, 0)
+    };
+    let size = |bytes: u64| human_bytes_style(bytes, size_decimals, size_style);
+    // Shortest prefix that still distinguishes a node from the others, so
+    // `nexus`/`march` become `n`/`m` until a `monarch` forces `ne`/`ma`/`mo`.
+    let peer_names: Vec<String> = value
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .map(|peers| {
+            peers
+                .iter()
+                .map(|peer| {
+                    peer.get("name")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| peer.get("node_id").and_then(|v| v.as_str()))
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let disambiguate = |name: &str| -> String {
+        let chars: Vec<char> = name.chars().collect();
+        let mut len = 1;
+        while len < chars.len()
+            && peer_names.iter().any(|other| {
+                other != name && other.chars().take(len).eq(chars.iter().copied().take(len))
+            })
+        {
+            len += 1;
+        }
+        chars.into_iter().take(len.min(8)).collect()
+    };
+    let size_cell = |bytes: u64, color: Option<table::Color>| {
+        Cell::adaptive(
+            size(bytes),
+            vec![
+                human_bytes_style(bytes, 1, SizeStyle::Short),
+                human_bytes_style(bytes, 0, SizeStyle::Terse),
+            ],
+            color,
+        )
+    };
+
+    let peers = value
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut peer_rows = Vec::new();
+    for peer in &peers {
+        let total = json_u64(peer, "total_bytes");
+        let used = json_u64(peer, "used_bytes");
+        let avail = total.saturating_sub(used);
+        let use_percent = share_percent(used, total);
+        let name = peer
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| peer.get("node_id").and_then(|v| v.as_str()).unwrap_or(""));
+        let fingerprint = peer
+            .get("fingerprint")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let short_id: String = fingerprint.chars().take(id_chars).collect();
+        let source = peer.get("source").and_then(|v| v.as_str()).unwrap_or("?");
+        // For self, show physical bytes with the logical count in brackets.
+        let stored = if source == "self" {
+            value
+                .get("dedup")
+                .and_then(|d| d.get("unique"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(used)
+        } else {
+            used
+        };
+        let used_text = if stored == used {
+            size(used)
+        } else {
+            format!("{}({})", size(stored), size(used))
+        };
+        let type_short = match source {
+            "self" => "sf",
+            "seed" => "sd",
+            "mdns" => "md",
+            "direct" => "dr",
+            _ => {
+                if source.len() >= 2 {
+                    &source[..2]
+                } else {
+                    source
+                }
+            }
+        };
+        peer_rows.push(Row::new(
+            vec![
+                Cell::adaptive(
+                    name.to_owned(),
+                    vec![name.chars().take(8).collect(), disambiguate(name)],
+                    None,
+                ),
+                Cell::adaptive(
+                    short_id.clone(),
+                    vec![
+                        fingerprint.chars().take(8).collect(),
+                        fingerprint.chars().take(4).collect(),
+                    ],
+                    None,
+                ),
+                Cell::adaptive(source.to_owned(), vec![type_short.to_owned()], None),
+                size_cell(total, None),
+                Cell::plain(used_text),
+                size_cell(avail, Some(table::Theme::avail_color(avail))),
+                Cell::adaptive(
+                    table::usage_bar(use_percent, bar_width, decimals),
+                    vec![
+                        table::usage_bar(use_percent, 3, 0),
+                        table::percent_text(use_percent, 0),
+                    ],
+                    Some(table::Theme::usage_color(use_percent)),
+                ),
+            ],
+            vec![
+                SortKey::Text(name.to_ascii_lowercase()),
+                SortKey::Text(short_id),
+                SortKey::Text(source.to_owned()),
+                SortKey::Num(total as f64),
+                SortKey::Num(used as f64),
+                SortKey::Num(avail as f64),
+                SortKey::Num(use_percent),
+            ],
+        ));
+    }
+    table::print_table(
+        Table {
+            title: format!("{} cluster peers", peer_rows.len()),
+            headers: vec!["NODE", "ID", "TYPE", "SIZE", "USED", "AVAIL", "USE%"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            ids: vec!["node", "id", "type", "size", "used", "avail", "use%"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            rows: peer_rows,
+            right: vec![false, false, false, true, true, true, false],
+            min_widths: vec![4, 4, 2, 2, 2, 2, 2],
+            shrink_order: vec![1, 6, 0, 3, 4, 5],
+            expand: vec![0, 1],
+        },
+        opts,
+    );
+
+    let instances = value
+        .get("instances")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut storage_rows = Vec::new();
+    for instance in &instances {
+        let used = json_u64(instance, "used");
+        let logical = json_u64(instance, "logical");
+        let unique = json_u64(instance, "unique");
+        let saved = json_u64(instance, "saved");
+        let dedup_percent = share_percent(saved, logical);
+        let name = instance.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        storage_rows.push(Row::new(
+            vec![
+                Cell::adaptive(name.to_owned(), vec![name.chars().take(8).collect()], None),
+                size_cell(used, None),
+                size_cell(logical, None),
+                size_cell(unique, None),
+                size_cell(saved, None),
+                Cell::adaptive(
+                    table::usage_bar(dedup_percent, bar_width, decimals),
+                    vec![
+                        table::usage_bar(dedup_percent, 3, 0),
+                        table::percent_text(dedup_percent, 0),
+                    ],
+                    Some(table::Color::Green),
+                ),
+            ],
+            vec![
+                SortKey::Text(name.to_ascii_lowercase()),
+                SortKey::Num(used as f64),
+                SortKey::Num(logical as f64),
+                SortKey::Num(unique as f64),
+                SortKey::Num(saved as f64),
+                SortKey::Num(dedup_percent),
+            ],
+        ));
+    }
+    table::print_table(
+        Table {
+            title: format!("{} storage instances", storage_rows.len()),
+            headers: vec!["INSTANCE", "USED", "LOGICAL", "UNIQUE", "SAVED", "DEDUP%"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            ids: vec!["instance", "used", "logical", "unique", "saved", "dedup%"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            rows: storage_rows,
+            right: vec![false, true, true, true, true, false],
+            min_widths: vec![4, 2, 2, 2, 2, 2],
+            shrink_order: vec![5, 0, 1, 2, 3, 4],
+            expand: vec![0],
+        },
+        opts,
+    );
 }
 
 /// Dial the local server over mTLS (pinning the node's own SPKI fingerprint)
 /// and `GET /_internal/cluster`, returning the JSON body.
-async fn fetch_cluster(config: &Config) -> Result<String, Box<dyn Error>> {
+async fn admin_request(
+    config: &Config,
+    method: &str,
+    path: &str,
+    body: Option<String>,
+) -> Result<String, Box<dyn Error>> {
     let secret = config
         .auth
         .secret
@@ -618,13 +1081,28 @@ async fn fetch_cluster(config: &Config) -> Result<String, Box<dyn Error>> {
         .connect(server_name, tcp)
         .await
         .map_err(|err| io::Error::other(format!("TLS handshake failed: {err}")))?;
-    let request = format!(
-        "GET /_internal/cluster HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n"
     );
+    if let Some(body) = &body {
+        let _ = write!(
+            request,
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+    }
+    request.push_str("\r\n");
     stream.write_all(request.as_bytes()).await?;
+    if let Some(body) = &body {
+        stream.write_all(body.as_bytes()).await?;
+    }
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await?;
     parse_http(&raw)
+}
+
+async fn fetch_cluster(config: &Config) -> Result<String, Box<dyn Error>> {
+    admin_request(config, "GET", "/_internal/cluster", None).await
 }
 
 /// The address to dial the local server: the advertise address (which defaults
@@ -683,8 +1161,8 @@ fn print_member_table(body: &str) {
         .cloned()
         .unwrap_or_default();
     println!(
-        "{:<24} {:<28} {:>8} {:>10} {:>10}",
-        "node_id", "addr", "health", "age(s)", "used"
+        "{:<24} {:<28} {:<7} {:>8} {:>10} {:>10}",
+        "node_id", "addr", "source", "health", "age(s)", "used"
     );
     let now = u64::try_from(crate::auth::now_secs()).unwrap_or(0);
     for peer in &peers {
@@ -702,13 +1180,17 @@ fn print_member_table(body: &str) {
             .get("used_bytes")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
+        let source = peer
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("seed");
         let age = if last_hello == 0 {
             String::from("-")
         } else {
             now.saturating_sub(last_hello).to_string()
         };
         println!(
-            "{id:<24} {addr:<28} {:>8} {age:>10} {used:>10}",
+            "{id:<24} {addr:<28} {source:<7} {:>8} {age:>10} {used:>10}",
             if healthy { "ok" } else { "unhealthy" }
         );
     }
@@ -744,6 +1226,40 @@ fn parse_duration(raw: &str) -> Result<u64, String> {
     value
         .checked_mul(multiplier)
         .ok_or_else(|| format!("duration {raw:?} overflows"))
+}
+
+/// How much room a size column has. `GiB` is the correct 1024-based label;
+/// `GB` and finally `G` are increasingly terse fallbacks for narrow tables,
+/// but the value always uses 1024-based steps.
+#[derive(Clone, Copy)]
+enum SizeStyle {
+    Full,
+    Short,
+    Terse,
+}
+
+/// Human-readable byte count with correct 1024-based units (`GiB`, `MiB`).
+fn human_bytes(bytes: u64) -> String {
+    human_bytes_style(bytes, 1, SizeStyle::Full)
+}
+
+/// Table variant: decimals and unit width follow the available columns.
+fn human_bytes_style(bytes: u64, decimals: usize, style: SizeStyle) -> String {
+    const FULL: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const SHORT: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const TERSE: [&str; 5] = ["B", "K", "M", "G", "T"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < FULL.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let units = match style {
+        SizeStyle::Full => FULL,
+        SizeStyle::Short => SHORT,
+        SizeStyle::Terse => TERSE,
+    };
+    format!("{value:.*}{}", decimals, units[unit])
 }
 
 /// Pluralization helper for the `entry`/`entries` summary lines.

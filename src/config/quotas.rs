@@ -60,6 +60,8 @@ pub struct Quotas {
     default: Option<u64>,
     /// Override rules, ordered by key (the source `BTreeMap` order).
     rules: Vec<Rule>,
+    /// v1.3 `scope = "instance"` limits, keyed by instance name.
+    instances: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,14 +113,78 @@ impl Quotas {
         Ok(Self {
             default: Some(default),
             rules,
+            instances: BTreeMap::new(),
         })
+    }
+
+    /// Apply v1.3 `[[quota]]` namespace rules on top of the legacy table.
+    /// Instance-scoped rules are parsed and validated but still need a
+    /// per-instance eviction pass; they are deliberately ignored here rather
+    /// than misapplied to a namespace of the same name.
+    pub fn apply_v13(
+        &mut self,
+        rules: &[crate::config::QuotaRuleConfig],
+    ) -> Result<(), ConfigError> {
+        for rule in rules {
+            let limit = parse_limit(&rule.target, &rule.limit)?;
+            if rule.scope == crate::config::QuotaScope::Instance {
+                self.instances.insert(rule.target.clone(), limit);
+                continue;
+            }
+            if rule.target == "*" || rule.target == "default" {
+                self.default = Some(limit);
+            } else if let Some(existing) = self
+                .rules
+                .iter_mut()
+                .find(|existing| existing.key == rule.target)
+            {
+                existing.limit = limit;
+                existing.pattern = parse_pattern(&rule.target)?;
+            } else {
+                self.rules.push(Rule {
+                    key: rule.target.clone(),
+                    limit,
+                    pattern: parse_pattern(&rule.target)?,
+                });
+            }
+        }
+        self.rules.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(())
     }
 
     /// Whether any quota is configured (a present table always has a
     /// `default`).
     #[must_use]
     pub fn is_configured(&self) -> bool {
-        self.default.is_some()
+        self.default.is_some() || !self.rules.is_empty() || !self.instances.is_empty()
+    }
+
+    /// One `(scope, target, limit)` vote per configured rule. Namespace rules
+    /// (including the default `*`) and v1.3 instance rules both participate in
+    /// the cluster's quota consensus gossip.
+    #[must_use]
+    pub fn votes(&self) -> Vec<(String, String, u64)> {
+        let mut votes = Vec::new();
+        if let Some(default) = self.default {
+            votes.push((String::from("namespace"), String::from("*"), default));
+        }
+        votes.extend(
+            self.rules
+                .iter()
+                .map(|rule| (String::from("namespace"), rule.key.clone(), rule.limit)),
+        );
+        votes.extend(
+            self.instances
+                .iter()
+                .map(|(name, limit)| (String::from("instance"), name.clone(), *limit)),
+        );
+        votes
+    }
+
+    /// v1.3 instance-scoped limit for a named instance.
+    #[must_use]
+    pub fn limit_for_instance(&self, instance: &str) -> Option<u64> {
+        self.instances.get(instance).copied()
     }
 
     /// The configured total (bytes) of `namespace`, or `None` when quotas
@@ -126,7 +192,10 @@ impl Quotas {
     /// `[storage.namespaces]` mapping).
     #[must_use]
     pub fn limit_for(&self, namespace: &str) -> Option<u64> {
-        let default = self.default?;
+        if !self.is_configured() {
+            return None;
+        }
+        let default = self.default;
         let tenant = namespace
             .split_once('|')
             .map_or(namespace, |(_forge, tenant)| tenant);
@@ -150,7 +219,7 @@ impl Quotas {
                 best = Some(rule);
             }
         }
-        Some(best.map_or(default, |rule| rule.limit))
+        best.map(|rule| rule.limit).or(default)
     }
 }
 
@@ -200,7 +269,7 @@ fn parse_pattern(key: &str) -> Result<Pattern, ConfigError> {
 
 /// Anchored glob: `*` matches any run of characters, including an empty
 /// one. Byte-wise, so UTF-8 names match exactly and only on whole bytes.
-fn glob_matches(pattern: &str, value: &str) -> bool {
+pub(crate) fn glob_matches(pattern: &str, value: &str) -> bool {
     let pattern = pattern.as_bytes();
     let value = value.as_bytes();
     let (mut pi, mut vi) = (0usize, 0usize);

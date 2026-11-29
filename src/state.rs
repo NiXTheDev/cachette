@@ -1,5 +1,6 @@
 //! Shared application state (plan task 3).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -8,8 +9,9 @@ use crate::auth::oidc::OidcVerifier;
 use crate::auth::runtime::{RuntimeVerifier, SharedRuntimeVerifier};
 use crate::auth::{AuthPolicy, Namespace, TokenStore};
 use crate::cluster::PeerTable;
+use crate::cluster::quota::ClusterQuota;
 use crate::cluster::relay::ClusterRelay;
-use crate::config::{Config, KeyCase, MinFree, OidcConfig, Quotas};
+use crate::config::{Config, KeyCase, MinFree, OidcConfig, Quotas, glob_matches};
 use crate::metrics::Metrics;
 use crate::storage::StorageBackend;
 use crate::tls::PeerPins;
@@ -83,6 +85,70 @@ pub struct OidcRuntime {
     pub boot_signature: Option<String>,
 }
 
+/// Named storage backends and the namespace -> instance routing table.
+/// Backends and the default instance are fixed at boot; routes are swapped
+/// atomically by a SIGHUP reload.
+#[derive(Default)]
+pub struct InstanceRegistry {
+    backends: BTreeMap<String, Arc<dyn StorageBackend>>,
+    routes: Vec<(String, String)>,
+    default_name: String,
+}
+
+impl InstanceRegistry {
+    pub fn new(
+        backends: BTreeMap<String, Arc<dyn StorageBackend>>,
+        routes: Vec<(String, String)>,
+        default_name: String,
+    ) -> Self {
+        Self {
+            backends,
+            routes,
+            default_name,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.backends.is_empty()
+    }
+
+    pub fn set_routes(&mut self, routes: Vec<(String, String)>) {
+        self.routes = routes;
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.backends.keys().cloned().collect()
+    }
+
+    /// Exact namespace match, then the longest matching glob, then `"*"`,
+    /// then the default instance.
+    pub fn resolve(&self, namespace: &str) -> &str {
+        let mut best: Option<(&str, &str)> = None; // (pattern, instance)
+        for (pattern, instance) in &self.routes {
+            let matches =
+                pattern == namespace || (pattern.contains('*') && glob_matches(pattern, namespace));
+            if !matches {
+                continue;
+            }
+            let is_star = pattern == "*";
+            let better = match best {
+                None => true,
+                Some((current, _)) => !is_star && (current == "*" || pattern.len() > current.len()),
+            };
+            if better {
+                best = Some((pattern, instance));
+            }
+        }
+        best.map(|(_, instance)| instance)
+            .filter(|name| self.backends.contains_key(*name))
+            .unwrap_or(self.default_name.as_str())
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn StorageBackend>> {
+        self.backends.get(name).cloned()
+    }
+}
+
 /// State threaded through every route handler.
 #[derive(Clone)]
 pub struct AppState {
@@ -90,11 +156,21 @@ pub struct AppState {
     pub version: &'static str,
     /// Node identity — replaced with the Ed25519 fingerprint during startup
     /// (plan task 13); the hostname placeholder applies only before then.
+    /// This is an identity key, never a display name.
     pub node_id: String,
+    /// Human node label (`[cluster] node_id`, falling back to the hostname).
+    /// Kept separate from `node_id` so status output can show a readable name
+    /// while identity comparisons use the fingerprint.
+    pub node_name: String,
     /// `--config <path>` placeholder; config loading lands in plan task 5.
     pub config_path: Option<PathBuf>,
     /// Storage handle; `None` until a backend is constructed (plan tasks 8-9).
+    /// v1.3: the `default` instance is also held here so capacity/reaper code
+    /// keeps its existing call shape.
     pub storage: Option<Arc<dyn StorageBackend>>,
+    /// v1.3 named storage instances and namespace routes. Empty for legacy
+    /// single-backend deployments and tests, which keep using `storage`.
+    pub instances: Arc<RwLock<InstanceRegistry>>,
     /// Cluster peer-certificate pins (plan task 14 / B2). Seeded from
     /// `[cluster] seed_fingerprints`; gates `/_internal/peers/*`.
     pub peers: Arc<PeerPins>,
@@ -133,9 +209,11 @@ pub struct AppState {
     /// empty, so every credential keeps its derived namespace.
     pub namespaces: Arc<std::collections::BTreeMap<String, String>>,
     /// Per-namespace byte limits (v1.2 workstream F, `docs/shared-cache.md`
-    /// §5). Boot-time wiring like the namespace mapping; the default has no
-    /// quotas, so every namespace is unlimited.
-    pub quotas: Arc<Quotas>,
+    /// §5). Swapped wholesale by a SIGHUP reload; the default has no quotas,
+    /// so every namespace is unlimited.
+    pub quotas: Arc<RwLock<Arc<Quotas>>>,
+    /// Cluster gossip: peer quota votes and per-(instance, namespace) usage.
+    pub cluster_quota: Arc<RwLock<ClusterQuota>>,
     /// Runner-visible base URL (`[server] external_url`, resolved from `listen`
     /// when unset) prefixed onto capability URLs minted for `/v2/*` (task 24).
     /// `None` yields host-relative URLs (tests without a configured host).
@@ -161,6 +239,11 @@ pub struct AppState {
     /// storage error and back on the next success. Tests flip it directly to
     /// exercise the `/readyz` storage-fault branch.
     pub storage_ok: Arc<AtomicBool>,
+    /// Health of the periodic sweep and eviction loops separately. Keeping
+    /// one atomic for both lets a successful tick from one mask a failure in
+    /// the other; `storage_ok()` combines them.
+    pub sweep_ok: Arc<AtomicBool>,
+    pub eviction_ok: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -170,8 +253,10 @@ impl AppState {
         Self {
             version: env!("CARGO_PKG_VERSION"),
             node_id: default_node_id(),
+            node_name: default_node_id(),
             config_path: None,
             storage: None,
+            instances: Arc::new(RwLock::new(InstanceRegistry::default())),
             peers: Arc::new(PeerPins::default()),
             peer_table: Arc::new(PeerTable::new()),
             tokens: Arc::new(TokenStore::open_memory().expect("in-memory token store")),
@@ -180,13 +265,16 @@ impl AppState {
             runtime: Arc::new(RwLock::new(None)),
             cache: Arc::new(RwLock::new(CacheLimits::default())),
             namespaces: Arc::new(std::collections::BTreeMap::new()),
-            quotas: Arc::new(Quotas::default()),
+            quotas: Arc::new(RwLock::new(Arc::new(Quotas::default()))),
+            cluster_quota: Arc::new(RwLock::new(ClusterQuota::default())),
             external_url: None,
             relay: None,
             capacity_total: 0,
             metrics: Arc::new(Metrics::default()),
             draining: Arc::new(AtomicBool::new(false)),
             storage_ok: Arc::new(AtomicBool::new(true)),
+            sweep_ok: Arc::new(AtomicBool::new(true)),
+            eviction_ok: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -278,9 +366,55 @@ impl AppState {
     /// per-request namespace resolution viable.
     #[must_use]
     pub fn storage_scoped(&self, namespace: &str) -> Option<Arc<dyn StorageBackend>> {
-        self.storage
-            .as_ref()
-            .map(|backend| backend.scoped(namespace))
+        let registry = self
+            .instances
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registry.is_empty() {
+            return self
+                .storage
+                .as_ref()
+                .map(|backend| backend.scoped(namespace));
+        }
+        let name = registry.resolve(namespace);
+        registry.get(name).map(|backend| backend.scoped(namespace))
+    }
+
+    /// Install the boot-time instance set and routing table.
+    pub fn set_instances(
+        &self,
+        backends: BTreeMap<String, Arc<dyn StorageBackend>>,
+        routes: Vec<(String, String)>,
+        default_name: String,
+    ) {
+        let mut registry = self
+            .instances
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *registry = InstanceRegistry::new(backends, routes, default_name);
+    }
+
+    /// Replace the live routing table on a SIGHUP reload. In-flight requests
+    /// that already cloned a scoped backend keep using it for that call.
+    pub fn set_routes(&self, routes: Vec<(String, String)>) {
+        self.instances
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_routes(routes);
+    }
+
+    /// Instance name a namespace resolves to, for logs and the cluster wire.
+    #[must_use]
+    pub fn resolve_storage(&self, namespace: &str) -> String {
+        let registry = self
+            .instances
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if registry.is_empty() {
+            String::from("default")
+        } else {
+            registry.resolve(namespace).to_owned()
+        }
     }
 
     /// Apply the admin namespace mapping (v1.2 workstream F,
@@ -299,7 +433,88 @@ impl AppState {
     /// `docs/shared-cache.md` §5), or `None` when quotas are off.
     #[must_use]
     pub fn quota_for(&self, namespace: &str) -> Option<u64> {
-        self.quotas.limit_for(namespace)
+        let local = self
+            .quotas
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .limit_for(namespace);
+        if local.is_some() {
+            return local;
+        }
+        // Semi-binding fallback: the cluster's plurality vote for this exact
+        // target, then its `*` catch-all. Abstentions are ignored by `consensus`.
+        let gossip = self
+            .cluster_quota
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gossip
+            .consensus("namespace", namespace)
+            .or_else(|| gossip.consensus("namespace", "*"))
+    }
+
+    /// Instance-scoped quota from the cluster's plurality vote, falling back
+    /// to its `instance` catch-all. Local instance rules are applied by the
+    /// eviction service; this is the gossip-derived soft budget used for
+    /// reserve-time admission.
+    #[must_use]
+    pub fn cluster_instance_quota(&self, namespace: &str) -> Option<u64> {
+        let instance = self.resolve_storage(namespace);
+        let gossip = self
+            .cluster_quota
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gossip
+            .consensus("instance", &instance)
+            .or_else(|| gossip.consensus("instance", "*"))
+    }
+
+    /// Summed fresh usage for the instance that owns `namespace`, across all
+    /// peers and namespaces. Includes the local instance's own report.
+    #[must_use]
+    pub fn cluster_usage_for(&self, namespace: &str) -> u64 {
+        let instance = self.resolve_storage(namespace);
+        self.cluster_quota
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .usage_for(&instance, crate::cluster::quota::USAGE_FRESH_FOR)
+    }
+
+    /// Remaining soft cluster budget for the instance that owns `namespace`,
+    /// or `None` when no instance-scoped rule has cluster consensus.
+    #[must_use]
+    pub fn cluster_budget_left(&self, namespace: &str) -> Option<u64> {
+        self.cluster_instance_quota(namespace)
+            .map(|limit| limit.saturating_sub(self.cluster_usage_for(namespace)))
+    }
+
+    /// Replace one peer's quota votes and usage reports from its heartbeat.
+    pub fn observe_quota(
+        &self,
+        node: &str,
+        votes: Vec<crate::cluster::quota::RuleVote>,
+        usage: Vec<crate::cluster::quota::UsageReport>,
+    ) {
+        self.cluster_quota
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(node, votes, usage);
+    }
+
+    /// Snapshot for the eviction reaper (boot and reload).
+    #[must_use]
+    pub fn quotas_snapshot(&self) -> Arc<Quotas> {
+        self.quotas
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the live quota rules (boot + SIGHUP reload).
+    pub fn set_quotas(&self, quotas: Quotas) {
+        *self
+            .quotas
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(quotas);
     }
 
     /// Replace the live cache limits (boot + SIGHUP reload).
@@ -323,11 +538,14 @@ impl AppState {
     /// 49 readiness signal).
     #[must_use]
     pub fn storage_ok(&self) -> bool {
-        self.storage_ok.load(Ordering::Relaxed)
+        self.sweep_ok.load(Ordering::Relaxed) && self.eviction_ok.load(Ordering::Relaxed)
     }
 
-    /// Record the storage backend's health (readiness signal).
+    /// Record overall storage health (used by tests and boot). The background
+    /// loops update their own flags separately.
     pub fn set_storage_ok(&self, ok: bool) {
+        self.sweep_ok.store(ok, Ordering::Relaxed);
+        self.eviction_ok.store(ok, Ordering::Relaxed);
         self.storage_ok.store(ok, Ordering::Relaxed);
     }
 
@@ -344,6 +562,11 @@ impl AppState {
     pub fn apply_reload(&self, config: &Config) {
         self.set_auth(AuthPolicy::from_config(config));
         self.set_cache_limits(CacheLimits::from_config(config));
+        self.set_routes(config.storage.routes.clone().into_iter().collect());
+        // Validation at load time guarantees the rules parse.
+        if let Ok(quotas) = crate::config::runtime_quotas(config) {
+            self.set_quotas(quotas);
+        }
         let reloaded_signature = config
             .auth
             .oidc
@@ -402,6 +625,28 @@ mod tests {
         assert_eq!(components.len(), 3, "unexpected version: {raw}");
     }
 
+    /// v1.3: instance-scoped consensus supplies a soft budget, and summed
+    /// fresh peer usage (with margin) consumes it. A single voter is not a
+    /// quorum, so no budget exists until two peers agree.
+    #[test]
+    fn cluster_instance_budget_uses_consensus_and_summed_usage() {
+        let state = AppState::new();
+        let vote = vec![(String::from("instance"), String::from("*"), 1000)];
+        state.observe_quota("a", vote.clone(), vec![]);
+        assert_eq!(state.cluster_instance_quota("acme|repo"), None);
+        state.observe_quota("b", vote, vec![]);
+        assert_eq!(state.cluster_instance_quota("acme|repo"), Some(1000));
+        assert_eq!(state.cluster_budget_left("acme|repo"), Some(1000));
+
+        state.observe_quota(
+            "a",
+            vec![(String::from("instance"), String::from("*"), 1000)],
+            vec![(String::from("default"), String::from("*"), 400)],
+        );
+        // 400 * 1.1 = 440; 1000 - 440 = 560.
+        assert_eq!(state.cluster_budget_left("acme|repo"), Some(560));
+    }
+
     /// `docs/shared-cache.md` §7: an exact `"<forge>|<tenant>"` mapping
     /// replaces the derived namespace; every other identity keeps it.
     #[test]
@@ -427,5 +672,29 @@ mod tests {
             state.resolve_namespace(Namespace::legacy()),
             Namespace::legacy()
         );
+    }
+
+    #[test]
+    fn registry_resolves_exact_then_longest_glob_then_star_then_default() {
+        let dir = std::env::temp_dir().join(format!("cachette-registry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let fs: Arc<dyn StorageBackend> =
+            Arc::new(crate::storage::fs::FsStorage::open(&dir).expect("fs"));
+        let mut backends = BTreeMap::new();
+        for name in ["default", "east", "scratch"] {
+            backends.insert(String::from(name), fs.clone());
+        }
+        let routes = vec![
+            (String::from("acme|*"), String::from("east")),
+            (String::from("acme|team/*"), String::from("scratch")),
+            (String::from("acme|team/exact"), String::from("default")),
+            (String::from("*"), String::from("default")),
+        ];
+        let registry = InstanceRegistry::new(backends, routes, String::from("default"));
+        assert_eq!(registry.resolve("acme|team/exact"), "default");
+        assert_eq!(registry.resolve("acme|team/other"), "scratch");
+        assert_eq!(registry.resolve("acme|ops"), "east");
+        assert_eq!(registry.resolve("other|ns"), "default");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
