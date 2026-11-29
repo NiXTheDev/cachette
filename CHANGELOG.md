@@ -1,6 +1,20 @@
 # Changelog
 
-All notable changes to cachette are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semantic versioning with the major digit reserved for truly breaking silently-incompatible changes. Design contracts live in `docs/`. Dates are the release commits' dates (Hangar publish timestamps can differ by a day).
+All notable changes to cachette are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semantic versioning with the major digit reserved for truly breaking silently-incompatible changes. Design contracts live in `docs/`. Dates are the release commits' dates (Hangar publish timestamps can differ by a day). Planned work lives in the `[Unreleased]` section at the top.
+
+## [Unreleased]
+
+Planned for 1.4, selected from `docs/` and the review notes:
+
+- **Payload layout conversion.** `cachette state layout` writes the tenant-scoped hierarchy with a BLAKE3-verified snapshot and a layout marker. The subcommand stays hidden until then.
+- **Credential hardening.** Dynamic bearer tokens move out of URLs into a header/body with digest storage, expiry, scope, `last_used_at`, masked `token list` and `token revoke --all`. HMAC gets a bounded replay cache and configurable leeway. Auth secrets already support `_file` paths; 1.4 may add hot JWT rotation.
+- **Peer trust.** TOFU pins persist under `server.data_path` with `cluster trust list|forget`, `cluster.tofu = false`, and readiness that tolerates zero peers while heartbeats gossip each node's cache endpoint URI.
+- **Performance.** SQL-side exact/prefix `find` with an index on `(namespace, key, version, created_at)`, sliding reservation leases, backend retries with pooling and circuit breaking, and byte counters that include streamed and relayed traffic.
+- **Observability.** Request-duration, auth-failure and backend-error metrics, per-instance used bytes and `build_info`; `--json` for `doctor`/`verify`/`gc`, `-n`/`--namespace` filters on maintenance commands, structured admin audit events, and opt-in read-time digest verification.
+- **Features.** Opt-in zstd/gzip compression per instance, server-side retention rules (`max_age`, `max_entries`, `min_hits`), cache import/export with warm-up, PROXY protocol v1/v2 on the peer listener with auto-negotiation for non-HTTP cluster transports, and possibly a cluster visualization sidecar.
+- **Tooling.** Container smoke test, README tables generated from the config schema with a version/config CI gate, fault-injection tests for remote backends, and pure-Rust equivalents of the real-client round-trips.
+
+On the bench (no design committed yet): a multi-arch digest-stitch publisher for the day arm64-in-QEMU compile cost outweighs an atomic `buildx --push`, and distro packages (apt/.deb plus AUR) from the release binary matrix. Rate limiting, replication, topology-aware placement, OTLP export and strict Twirp mode are explicitly deferred until a deployment need justifies them.
 
 ## [1.3.0] - 2026-11-23
 
