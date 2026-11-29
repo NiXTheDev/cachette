@@ -452,6 +452,41 @@ impl AppState {
             .or_else(|| gossip.consensus("namespace", "*"))
     }
 
+    /// Instance-scoped quota from the cluster's plurality vote, falling back
+    /// to its `instance` catch-all. Local instance rules are applied by the
+    /// eviction service; this is the gossip-derived soft budget used for
+    /// reserve-time admission.
+    #[must_use]
+    pub fn cluster_instance_quota(&self, namespace: &str) -> Option<u64> {
+        let instance = self.resolve_storage(namespace);
+        let gossip = self
+            .cluster_quota
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gossip
+            .consensus("instance", &instance)
+            .or_else(|| gossip.consensus("instance", "*"))
+    }
+
+    /// Summed fresh usage for the instance that owns `namespace`, across all
+    /// peers and namespaces. Includes the local instance's own report.
+    #[must_use]
+    pub fn cluster_usage_for(&self, namespace: &str) -> u64 {
+        let instance = self.resolve_storage(namespace);
+        self.cluster_quota
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .usage_for(&instance, crate::cluster::quota::USAGE_FRESH_FOR)
+    }
+
+    /// Remaining soft cluster budget for the instance that owns `namespace`,
+    /// or `None` when no instance-scoped rule has cluster consensus.
+    #[must_use]
+    pub fn cluster_budget_left(&self, namespace: &str) -> Option<u64> {
+        self.cluster_instance_quota(namespace)
+            .map(|limit| limit.saturating_sub(self.cluster_usage_for(namespace)))
+    }
+
     /// Replace one peer's quota votes and usage reports from its heartbeat.
     pub fn observe_quota(
         &self,
@@ -588,6 +623,28 @@ mod tests {
             .map(|part| part.parse::<u64>().expect("version component is numeric"))
             .collect();
         assert_eq!(components.len(), 3, "unexpected version: {raw}");
+    }
+
+    /// v1.3: instance-scoped consensus supplies a soft budget, and summed
+    /// fresh peer usage (with margin) consumes it. A single voter is not a
+    /// quorum, so no budget exists until two peers agree.
+    #[test]
+    fn cluster_instance_budget_uses_consensus_and_summed_usage() {
+        let state = AppState::new();
+        let vote = vec![(String::from("instance"), String::from("*"), 1000)];
+        state.observe_quota("a", vote.clone(), vec![]);
+        assert_eq!(state.cluster_instance_quota("acme|repo"), None);
+        state.observe_quota("b", vote, vec![]);
+        assert_eq!(state.cluster_instance_quota("acme|repo"), Some(1000));
+        assert_eq!(state.cluster_budget_left("acme|repo"), Some(1000));
+
+        state.observe_quota(
+            "a",
+            vec![(String::from("instance"), String::from("*"), 1000)],
+            vec![(String::from("default"), String::from("*"), 400)],
+        );
+        // 400 * 1.1 = 440; 1000 - 440 = 560.
+        assert_eq!(state.cluster_budget_left("acme|repo"), Some(560));
     }
 
     /// `docs/shared-cache.md` §7: an exact `"<forge>|<tenant>"` mapping

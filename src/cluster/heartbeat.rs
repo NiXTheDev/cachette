@@ -86,8 +86,9 @@ pub struct HeartbeatConfig {
     pub quota_state: Arc<RwLock<ClusterQuota>>,
     /// Live quota rules, snapshotted per heartbeat so SIGHUP reloads apply.
     pub quotas: Arc<RwLock<Arc<crate::config::Quotas>>>,
-    /// Namespace of this server's payload accounting, for usage reports.
-    pub instance_name: String,
+    /// Named storage instances: every instance reports its own accounted
+    /// bytes so peers can sum cluster usage per instance (v1.3).
+    pub instances: Arc<RwLock<crate::state::InstanceRegistry>>,
 }
 
 /// Handle to the spawned heartbeat task (plan task 47). Wraps the task's
@@ -233,16 +234,29 @@ async fn send_all(
     used: u64,
     total: u64,
 ) {
-    // v1.3: quota votes and this node's usage piggyback on the heartbeat.
-    let usage: Vec<UsageReport> = vec![(config.instance_name.clone(), String::from("*"), used)];
+    // v1.3: quota votes and every instance's usage piggyback on the heartbeat.
+    // One report per instance, under the public "*" namespace: peers sum them
+    // for soft admission with a staleness margin.
+    let usage: Vec<UsageReport> = {
+        let registry = config
+            .instances
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry
+            .names()
+            .into_iter()
+            .filter_map(|name| {
+                registry
+                    .get(&name)
+                    .map(|backend| (name, String::from("*"), backend.used_bytes_sync()))
+            })
+            .collect()
+    };
     let quota_rules: Vec<RuleVote> = config
         .quotas
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .votes()
-        .into_iter()
-        .map(|(target, limit)| (String::from("namespace"), target, limit))
-        .collect();
+        .votes();
     let payload = serde_json::json!({
         "node_id": config.node_id,
         "used_bytes": used,

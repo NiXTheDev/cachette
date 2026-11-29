@@ -301,6 +301,13 @@ pub async fn reserve(
         }
         None => limits.max_size.saturating_sub(used),
     };
+    // v1.3: a consensus-derived instance budget narrows the window the tenant
+    // sees. Local namespace quotas stay authoritative; this is the gossip-side
+    // soft cap, with summed peer usage and a staleness margin already applied.
+    let cache_size = match state.cluster_budget_left(&namespace.0) {
+        Some(left) => cache_size.min(left),
+        None => cache_size,
+    };
     // Cluster seam (plan tasks 30/31): when a relay is present (cluster mode),
     // placement picks the owner. A remote owner takes the reservation and the
     // client keeps A's `cacheId`; a self owner (or no peers yet) falls through

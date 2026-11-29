@@ -319,7 +319,7 @@ async fn serve(config: Config, cli: Cli) -> Result<(), Box<dyn Error>> {
             draining: draining.clone(),
             quota_state: state.cluster_quota.clone(),
             quotas: state.quotas.clone(),
-            instance_name: default_name.clone(),
+            instances: state.instances.clone(),
         })
     });
 
@@ -361,12 +361,19 @@ async fn serve(config: Config, cli: Cli) -> Result<(), Box<dyn Error>> {
     let sweep_storages = fs_backends.clone();
     let sweep_metrics = state.metrics.clone();
     let sweep_storage_ok = state.sweep_ok.clone();
+    let sweep_quota = state.cluster_quota.clone();
     let sweep_interval = reaper.interval();
     let sweep_task = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(sweep_interval);
         ticker.tick().await;
         loop {
             ticker.tick().await;
+            // Reconcile gossip: reports older than the freshness window must
+            // not keep inflating or deflating cluster admission.
+            sweep_quota
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .prune_stale(cachette::cluster::quota::USAGE_FRESH_FOR);
             let mut all_ok = true;
             for sweep_storage in &sweep_storages {
                 match reaper.sweep_once(sweep_storage).await {

@@ -159,15 +159,25 @@ impl Quotas {
         self.default.is_some() || !self.rules.is_empty() || !self.instances.is_empty()
     }
 
-    /// One `(target, limit)` vote per configured rule, with `*` carrying the
-    /// default. Used by the cluster's quota consensus gossip.
+    /// One `(scope, target, limit)` vote per configured rule. Namespace rules
+    /// (including the default `*`) and v1.3 instance rules both participate in
+    /// the cluster's quota consensus gossip.
     #[must_use]
-    pub fn votes(&self) -> Vec<(String, u64)> {
+    pub fn votes(&self) -> Vec<(String, String, u64)> {
         let mut votes = Vec::new();
         if let Some(default) = self.default {
-            votes.push((String::from("*"), default));
+            votes.push((String::from("namespace"), String::from("*"), default));
         }
-        votes.extend(self.rules.iter().map(|rule| (rule.key.clone(), rule.limit)));
+        votes.extend(
+            self.rules
+                .iter()
+                .map(|rule| (String::from("namespace"), rule.key.clone(), rule.limit)),
+        );
+        votes.extend(
+            self.instances
+                .iter()
+                .map(|(name, limit)| (String::from("instance"), name.clone(), *limit)),
+        );
         votes
     }
 

@@ -287,19 +287,25 @@ configured rules and its usage in the heartbeat. For each `(scope, target)`:
 3. otherwise no quota applies.
 
 A single configured server among abstainers sets the cluster value for that
-target. In this release the heartbeat still publishes one aggregate usage row
-for the default instance; peer usage is stored by `(instance, namespace)` but
-is **not** summed into admission control, and key-bearing v3 requests do not
-carry an instance name. Treat cluster quotas as rule consensus only, not as
-an enforced shared budget. Adding instances can therefore multiply capacity,
-and eventual gossip convergence allows a small overshoot. A server that loses
-its consensus view falls back to its own rules (or none).
+target. `[[quota]]` rules with `scope = "instance"` take part in the vote, so
+an instance-scoped limit can become a cluster-level soft budget once two peers
+agree. Each heartbeat publishes one usage row per configured instance (under
+the public `*` namespace). Reserve-time admission reads the summed usage for
+the instance that owns the resolved namespace, ignores reports older than 30
+seconds, and adds a 10% margin for growth between heartbeats; a periodic sweep
+prunes stale reports. The remaining budget clamps `cacheSize` on v1 reserves
+and is a hard `503` refusal on owner-side v1/v2 reserves. This is a soft
+budget: adding instances still multiplies capacity, and gossip lag can allow a
+small overshoot. A server that loses its consensus view falls back to its own
+rules (or none); local namespace quotas remain authoritative.
 
-Quota rules and usage piggyback on the existing heartbeat. A dedicated gossip
-protocol is planned as a follow-up. Peer protocol version 3 carries the
-instance name on key-bearing requests; a v2 peer receives `426 Upgrade
-Required` and is excluded from placement, so a mixed cluster drains instead
-of risking cross-tenant writes.
+The instance is derived on the receiving server from the resolved namespace,
+never taken from the peer wire, so a client-asserted instance name cannot
+widen another tenant's budget. Quota rules and per-instance usage piggyback on
+the existing heartbeat; a dedicated gossip protocol is planned as a follow-up.
+Peer protocol version 3 carries the namespace on key-bearing requests; a v2
+peer receives `426 Upgrade Required` and is excluded from placement, so a
+mixed cluster drains instead of risking cross-tenant writes.
 
 ## Operations and reload
 

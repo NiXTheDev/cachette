@@ -470,7 +470,9 @@ async fn heartbeat_spawn_registers_the_own_node_immediately() {
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         quota_state: Arc::new(std::sync::RwLock::new(Default::default())),
         quotas: Arc::new(std::sync::RwLock::new(Arc::new(Default::default()))),
-        instance_name: String::from("default"),
+        instances: Arc::new(std::sync::RwLock::new(
+            cachette::state::InstanceRegistry::default(),
+        )),
     });
     // Registration is synchronous, so the record exists before any tick runs.
     let peers = table.snapshot();
