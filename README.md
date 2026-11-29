@@ -2,7 +2,7 @@
 
 A small, self-contained GitHub Actions **cache server**: one static binary that serves both the legacy `artifactcache` v1 REST API (what Forgejo `act_runner` speaks) and the v2 Twirp `CacheService` API (what the GitHub Actions toolkit and `docker buildx --cache-to type=gha` speak) over just two ports: one serves the runner-facing endpoints, the other serves the clustering needs (see [Clustering](./docs/cluster.md)).
 
-- Blobs live on the local filesystem under a directory you choose; metadata and usage accounting live in a SQLite file beside them - schema-versioned, with verified migrations and a refuse-newer-than-binary check on upgrade.
+- One or more named storage instances hold blobs: local `fs` roots, OS-mounted SMB/NFS/WebDAV, or native S3, Azure Blob, WebDAV, FTP, SFTP and copyparty backends. Namespaces route to instances; metadata and usage accounting live in one SQLite control database per server - schema-versioned, with verified migrations and a refuse-newer-than-binary check on upgrade.
 - Auth comes from the CREDENTIAL, not the request: Forgejo HMAC headers, bearer tokens, optional OIDC bearer JWTs and forge runtime tokens. Opt in to multi-tenancy and one cachette serves many forges, each tenant isolated in its own storage namespace with its own quota.
 - Optional peer-to-peer clustering discovers nodes, tracks capacity, and places a cache write on the least-loaded healthy owner. The peer wire carries the tenant namespace and refuses a mixed protocol version.
 
@@ -23,7 +23,13 @@ A small, self-contained GitHub Actions **cache server**: one static binary that 
 - **Multi-tenant namespaces (opt-in).** An accepted OIDC or forge-runtime token's tenant selects a storage namespace; the same key in two namespaces is two isolated entries. Admin mappings in `[storage.namespaces]` can fold several identities into one shared namespace. Capability URLs MAC-bind the namespace, so a URL minted for one tenant cannot be replayed into another. Single-tenant deployments are byte-identical: every credential resolves to the legacy namespace until a tenant-yielding plane is enabled.
 - **Per-namespace quotas.** `[storage.quotas]` limits each namespace independently, with exact or tenant-side wildcard rules and a required `default`. An over-quota namespace is evicted first (worst excess first, LRU within it), before the global `min_free` floor reclaims anything.
 - **Forge runtime tokens.** `[auth.runtime."<forge>"]` verifies HS256 tokens signed by a forge's general token secret (a file path, read at boot), with an optional scope allow-list and claim pins. Runtime tokens are tried before OIDC; a tenant-yielding plane requires `auth.mode = "bearer"`.
-- **Namespace-aware cluster wire.** Every key-bearing peer request carries the resolved namespace and `x-cachette-peer-protocol: 2`; a missing or different version is refused with `426 Upgrade Required` before hello/heartbeat can refresh health. Multi-tenant clusters are supported; a mixed cluster drains to "no healthy peer" rather than merging tenants' rows.
+- **Namespace-aware cluster wire.** Every key-bearing peer request carries the resolved namespace and `x-cachette-peer-protocol: 3`; a missing or different version is refused with `426 Upgrade Required` before hello/heartbeat can refresh health. Multi-tenant clusters are supported; a mixed cluster drains to "no healthy peer" rather than merging tenants' rows.
+- **Multiple storage instances.** `[[storage.instances]]` declares named roots; `[storage.routes]` maps namespaces by exact match, longest glob, `*` and then `default`. Routes and `[[quota]]` rules reload on SIGHUP; the instance set is boot-only. One server owns one control database; instances are isolated by namespace and accounting keys.
+- **Backend capabilities.** `StorageBackend::capabilities()` drives validation instead of switching on `type`. CDC stays on `fs`/mount instances; remote whole-blob stores use a sparse local read-through cache. S3 and Azure sign requests in-process, copyparty speaks native up2k, and SFTP can pin its host key with `known_hosts_file`. HTTPS endpoints require an explicit `ca_pem`.
+- **Per-forge auth.** `[auth.forge."<label>"]` carries HMAC, runtime-token and OIDC settings together, so `auth.mode = "merge"` stays valid next to the tenant-yielding planes. Legacy auth tables keep working with a boot-time deprecation warning.
+- **Cluster quota consensus.** Quota rules and per-namespace usage ride on heartbeats; local rules win, otherwise a plurality vote per target supplies the fallback (at least two agreeing peers). This is rule consensus, not an enforced shared budget.
+- **Offline migration.** `doctor --migrate-config` plans or writes a v1.3 config and `doctor --migrate` moves state with verified BLAKE3 snapshots. `state restore/retag/delete-source` are separate explicit commands with typed confirmations. A legacy config still boots unchanged.
+- **Rich cluster status.** `cachette cluster status` renders duf-style tables for peers and per-instance usage with themes (`--theme`), multi-column sort (`--sort`) and per-instance dedup figures.
 
 ## Quickstart
 
@@ -64,7 +70,7 @@ A small, self-contained GitHub Actions **cache server**: one static binary that 
 
    ```bash
    curl http://127.0.0.1:8080/health
-   # {"version":"1.2.0","node_id":"<64-hex fingerprint>"}
+   # {"version":"1.3.0","node_id":"<64-hex fingerprint>"}
    ```
 
    `GET /metrics` on the same listener returns the Prometheus text-format counters (`requests_total{route,code}`, `bytes_in`, `bytes_out`, `evictions_total`, `reservations_active`, `storage_used_bytes`):
@@ -168,7 +174,7 @@ export CACHETTE__AUTH__SECRET="change-me-to-16-plus-chars"
 
 ### Live reload
 
-`cachette serve` re-reads the config file on `SIGHUP` (Unix) without dropping connections. Reloadable: `[auth]` (`mode`, `secret`, `tokens`, `hmac_max_age_seconds`), the per-request `[cache]`/`[storage.fs]` admission numbers (`max_size`, `min_free`, `reservation_ttl_seconds`, `key_case`, `signed_url_ttl_seconds`, `max_chunk_bytes`), and `[log] level`. Boot-only (listener, storage backend and data directory, cluster wiring, `[v2]` JWT secret, `[auth.oidc]`, `[auth.runtime]`, `[storage.namespaces]` and `[storage.quotas]` — reload keeps the boot verifiers, mappings and quotas) — restart to change. A malformed file is rejected and the previous config stays in effect. See [docs/configuration.md](docs/configuration.md#live-reload).
+`cachette serve` re-reads the config file on `SIGHUP` (Unix) without dropping connections. Reloadable: the `[auth]` policy and forge blocks, the `[server]` admission knobs (`max_size`, `eviction`, `key_case`, `reservation_ttl_seconds`, `max_chunk_bytes`, `drain_grace_seconds`), `[storage.routes]`, `[[quota]]` rules, and `[log] level`. Boot-only: the listener, data directory and instance set, cluster wiring, and the boot-installed OIDC and runtime verifiers (a changed verifier section warns until restart). A malformed file is rejected and the previous config stays in effect. See [docs/configuration.md](docs/configuration.md#live-reload).
 
 ## CLI usage
 
@@ -186,7 +192,13 @@ Commands:
   token mint
     hmac              Print a Forgejo artifactcache HMAC token for the secret
     buildx-jwt        Print a JWT to use with buildx cache exports
-  cluster status      Print the live cluster member table from a running server
+  cluster status      Print duf-style peer + per-instance tables from a running server
+  cluster peer list   Inspect the live peer table (--watch[=INTERVAL])
+  cluster peer add/remove/edit
+                      Mutate the live peer table through the admin endpoint
+  state migrate/restore/retag/delete-source
+                      Offline state migration with typed confirmations
+  config example      Print the generated example config (secrets masked)
 
 Options:
   --config <path>   Path to a TOML config file (overrides the platform default)
@@ -203,9 +215,9 @@ Options:
 - `cachette gc` runs one TTL-reaper + orphan-blob sweep (the same pass the server runs periodically) and exits.
 - `cachette doctor` is a read-only health check: config, writable data dir, SQLite `PRAGMA integrity_check`, identity fingerprint, seed reachability, and disk headroom. It exits non-zero when any check fails.
 - `cachette token mint --scope read|write [--repo owner/repo] [--run N]` prints the `Forgejo-Cache-*` header values for the configured `auth.secret`, so an operator never hand-rolls the HMAC.
-- `cachette cluster status [--watch]` reads the live member table from a running server over a loopback admin endpoint. It is the only subcommand that needs a live server.
+- `cachette cluster status [--sort <keys>] [--theme <name>]` reads the live member table from a running server over a loopback admin endpoint. It renders duf-style peer and per-instance tables; `--sort node,-used` orders one or more columns and `--theme auto|none|dark|light|ansi` picks the palette (`auto` follows the terminal and `NO_COLOR`). The `cluster peer` and `cluster status` subcommands are the ones that need a live server.
 - `verify`, `cache`, and `gc` take an exclusive lock on the data directory and refuse with a clear message while a server (or another ops command) holds it. `doctor` and `token mint` never touch the data directory and do not lock.
-- `cachette --version` prints `cachette 1.2.0`.
+- `cachette --version` prints `cachette 1.3.0`.
 - A configuration error exits with status `2`.
 
 ## Authentication
@@ -265,7 +277,7 @@ Set `[cluster] enabled = true`, list peers in `seeds`, and pin their fingerprint
 
 ### CI & releases
 
-Three Forgejo workflows (`.forgejo/workflows/`) take a commit from lint to published artifact. `push-checks.yml` (every branch push) and `pr-checks.yml` (pull requests to `release`) run the same gates: rustfmt/clippy, the workspace tests including the v1 + v2 real-client round-trips (`node`/`npm`/`go` must be present or the job fails), the example-config/compose lint, and the multi-node cluster suites - followed by the docker job: a registry-published multi-arch image (`linux/amd64` + `linux/arm64`) on EVERY branch push - `release` carries the bare-semver tags `1.2.0`/`1.2`/`1` + `latest` + `release` read from `Cargo.toml`, other branches carry the regexY-style dev scheme (`dev`/`latest`/`<version>-dev` + truncations, with `latest` tracking dev between releases), and PR runs publish a flyweight `pr-<number>` tag. Both legs share a buildkit layer cache served by cachette itself (docker buildx `type=gha` against the `acc.nixthedev.ru` cache; an unset `CACHETTE_BUILDX_JWT` only means cache misses, never failures). The `actions/cache@v6` steps (rustup toolchains, the cargo registry/target cache, the xwin SDK) ride a cachette-served cache endpoint as well. `release.yml` runs on `v*` tags and on pushes to the `release` branch: it cross-compiles the eight targets (linux gnu+musl, windows gnu/msvc/gnullvm; amd64+arm64), writes `SHA256SUMS`, and attaches the binaries + checksums to a release tagged `v<version>` - the pushed tag on a tag build, or `Cargo.toml`'s package version on a `release`-branch build. Merging a `feat/*` pull request into `release` therefore fires both pipelines at once: the image publish and the release cut.
+Three Forgejo workflows (`.forgejo/workflows/`) take a commit from lint to published artifact. `push-checks.yml` (every branch push) and `pr-checks.yml` (pull requests to `release`) run the same gates: rustfmt/clippy, the workspace tests including the v1 + v2 real-client round-trips (`node`/`npm`/`go` must be present or the job fails), the example-config/compose lint, and the multi-node cluster suites - followed by the docker job: a registry-published multi-arch image (`linux/amd64` + `linux/arm64`) on EVERY branch push - `release` carries the bare-semver tags `1.3.0`/`1.3`/`1` + `latest` + `release` read from `Cargo.toml`, other branches carry the regexY-style dev scheme (`dev`/`latest`/`<version>-dev` + truncations, with `latest` tracking dev between releases), and PR runs publish a flyweight `pr-<number>` tag. Both legs share a buildkit layer cache served by cachette itself (docker buildx `type=gha` against the `acc.nixthedev.ru` cache; an unset `CACHETTE_BUILDX_JWT` only means cache misses, never failures). The `actions/cache@v6` steps (rustup toolchains, the cargo registry/target cache, the xwin SDK) ride a cachette-served cache endpoint as well. `release.yml` runs on `v*` tags and on pushes to the `release` branch: it cross-compiles the eight targets (linux gnu+musl, windows gnu/msvc/gnullvm; amd64+arm64), writes `SHA256SUMS`, and attaches the binaries + checksums to a release tagged `v<version>` - the pushed tag on a tag build, or `Cargo.toml`'s package version on a `release`-branch build. Merging a `feat/*` pull request into `release` therefore fires both pipelines at once: the image publish and the release cut.
 
 ## Not in this release
 
@@ -273,7 +285,8 @@ These are intentionally out of scope for this version; cachette does not adverti
 
 - Server-side (on-the-fly) compression of blob contents.
 - Application-level encryption of blobs (transport is TLS, not the Noise protocol). Encrypt the storage volume instead (see [docs/encrypted-storage.md](docs/encrypted-storage.md)).
-- Storage backends other than the local filesystem (no S3 or WebDAV).
+- Tenant-scoped payload directory layout and its offline conversion; the hashed `blobs/parts/chunks` layout is unchanged on upgrade.
+- An enforced cluster-wide storage budget: quota rules are consensus across peers, not a summed admission control.
 - Replication of cache entries between nodes: each entry lives on the single node that owns it.
 
 ## License

@@ -1,6 +1,6 @@
 # Configuration
 
-cachette is configured by a single TOML file plus optional environment overrides. This page is the full reference; the README has a compact table.
+cachette is configured by a single TOML file plus optional environment overrides. The generated [cachette.example.toml](../cachette.example.toml) carries every key with its default; `cachette config example` regenerates it from the same schema. This page explains the groups and the rules that apply to them.
 
 ## Load order
 
@@ -9,91 +9,78 @@ cachette is configured by a single TOML file plus optional environment overrides
 3. If neither exists, the built-in defaults are used.
 4. `CACHETTE__*` environment variables are applied last and win over the file.
 
-Unknown keys, unknown `CACHETTE__*` variables, wrong types, and values outside their allowed set are all hard errors that name the offending key or variable. This is deliberate: a typo fails the boot instead of silently keeping a default.
+Unknown keys, unknown `CACHETTE__*` variables, wrong types, and values outside their allowed set are all hard errors that name the offending key or variable. A typo fails the boot instead of silently keeping a default.
 
 ## Reference
-
-Closed sets (enums) are validated at parse time; structural rules (below) at `load` time.
 
 ### `[server]`
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `listen` | string | `"0.0.0.0:8080"` | `host:port`; IPv6 literals bracketed, e.g. `[::1]:8080`. |
-| `external_url` | string | derived | Absolute base URL advertised to clients. When unset it is derived from `listen` as `http://<host>:<port>`, with a wildcard host mapped to loopback (`0.0.0.0` -> `127.0.0.1`, `::` -> `[::1]`). Set it explicitly to your public `https://...` when a reverse proxy terminates TLS, so the v1 `archiveLocation` and v2 capability URLs are absolute and correct. |
-| `tls_cert` | path | unset | PEM certificate. Must be set together with `tls_key`. When both are set the main listener terminates TLS with this pair; when both are unset the listener is plaintext HTTP and the edge terminates TLS. |
-| `tls_key` | path | unset | PEM private key. Must be set together with `tls_cert`. |
-| `max_chunk_bytes` | integer | `67108864` (64 MiB) | Largest single upload chunk (v1 `PATCH`) or Azure block (v2) accepted. The request path streams uploads, so this bounds one in-flight request rather than the process; a body over the cap is rejected with 400. Must be at least as large as the biggest chunk your client sends (the go-actions-cache client uses 32 MiB). |
-| `drain_grace_seconds` | integer | `30` | Graceful-shutdown drain window. On SIGTERM/SIGINT the node advertises `draining` (heartbeat + `/readyz`), refuses new uploads with `503` + `Retry-After`, keeps serving in-flight requests, and exits after at most this many seconds. |
-
-The node identity certificate (minted on first boot, see [cluster.md](cluster.md)) is served by the dedicated cluster port only — never on the main listener.
-
-### `[storage]` and `[storage.fs]`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `storage.backend` | `fs` | `fs` | The filesystem backend is the only one in this release. |
-| `storage.fs.path` | path | `"/var/lib/cachette"` | Blob root. The SQLite index and the default identity directory live here. |
-| `storage.fs.min_free` | fraction / percent / bytesize | `0.2` | Share of `total` (see `[cache] max_size`) that must stay free; eviction runs while `total - used < min_free`. This is a reserve inside `total`, not a second size limit. |
-| `storage.namespaces` | map `"<forge>\|<tenant>"` -> namespace | `{}` | Admin mapping applied when a credential resolves its namespace. An exact match replaces the derived name; other identities keep it. Boot-only. See [shared-cache.md](shared-cache.md#7-many-forges-one-cache). |
-| `storage.quotas` | table of bytesizes | unset | Per-namespace byte limits. Absent means every namespace is unlimited; a present table requires a `default` and accepts exact (`"<forge>\|<tenant>"`) and wildcard (`"<tenant-pattern>"`, `"<forge>\|<tenant-pattern>"`) overrides. See [shared-cache.md](shared-cache.md#5-quotas-and-eviction-fairness). |
-
-`min_free` accepts three forms:
-
-- a fraction between `0` and `1` (exclusive) as a bare number: `min_free = 0.2`
-- a percent string: `min_free = "20%"`
-- a bytesize string, **1024-based** (so `GB` == `GiB`): `min_free = "2GiB"` or `min_free = "2GB"`
-
-A bare word such as `min_free = "abc"` and an out-of-range fraction are rejected. Set an explicit `path` on Windows; the default is a Unix-style path.
-
-Together the two knobs define one capacity model: `total` is `cache.max_size` when set (otherwise the filesystem total), and `min_free` reserves part of it; eviction targets `free = total - used >= min_free`. In other words, the usable band is `total - min_free`.
-
-### `[cache]`
-
-| Key | Type | Default | Notes |
-|---|---|---|---|
-| `cache.max_size` | integer | `0` | Hard ceiling in bytes for `total`, across all namespaces. `0` means no configured ceiling, so the filesystem's total is used instead. Per-namespace `[storage.quotas]` can only narrow the resulting window. |
-| `eviction` | `lru` / `oldest` / `none` | `lru` | `lru` and `oldest` reclaim space down to the free-space floor; `none` refuses a new reservation when below the floor instead. |
+| `listen` | string | `"0.0.0.0:8080"` | Runner-facing `host:port`; IPv6 literals bracketed, e.g. `[::1]:8080`. |
+| `data_path` | path | config file's parent | Directory -> `<dir>/cachette.db`, or a `.db` file path. The control DB, token store and identity live here. |
+| `external_url` | string | derived | Absolute base URL for capability URLs. Unset derives from `listen`, mapping wildcard hosts to loopback. Set it explicitly behind a reverse proxy. |
+| `max_size` | bytesize / integer | `0` | Capacity ceiling for admission; `0` uses the filesystem total. A named instance may override it. |
+| `eviction` | `lru` / `oldest` / `none` | `lru` | `none` refuses new reservations below the free-space floor instead of reclaiming. |
 | `key_case` | `lower` / `preserve` | `preserve` | Key normalization before exact and prefix matching. |
-| `reservation_ttl_seconds` | integer | `3600` | Reservation lifetime; must be greater than `0`. Expired reservations and their partial chunk files are reaped. |
+| `reservation_ttl_seconds` | integer | `3600` | Reservation lifetime; must be greater than `0`. |
+| `max_chunk_bytes` | integer | `67108864` | Largest v1 upload chunk. Must be at least as large as the client's chunk size. |
+| `drain_grace_seconds` | integer | `30` | Graceful-shutdown window: advertise `draining`, refuse new uploads, finish in-flight work. |
+| `tls_cert` / `tls_key` | path | unset | Main-listener TLS pair; both set together or neither. The peer listener always uses the node identity. |
+| `level` / `format` | enum | `info` / `text` | Log level and format; also available under `[log]` for compatibility. |
 
-### `[auth]`, `[v1]`, `[v2]`
+### `[auth]`
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `auth.mode` | `hmac` / `bearer` / `merge` | `merge` | See the auth modes table in the README. |
-| `auth.secret` | string | unset | Shared secret for HMAC and (by fallback) the Twirp JWT. **Required to serve**, minimum 16 characters. Only `--print-config` tolerates an unset secret. |
-| `auth.tokens` | list of strings | `[]` | Static bearer tokens. |
-| `auth.hmac_max_age_seconds` | integer | `600` | Maximum age of an HMAC signature; `0` disables the staleness check. A timestamp more than 5 seconds in the future is always rejected. |
-| `v1.signed_url_ttl_seconds` | integer | `900` | TTL for v1 `archiveLocation` tokens **and** v2 capability URLs. |
-| `v2.jwt_secret` | string | falls back to `auth.secret` | HS256 secret used to validate the Twirp JWT. |
-| `v2.jwt_ttl_seconds` | integer | `300` | TTL for the self-minted Twirp JWT. |
+| `mode` | `hmac` / `bearer` / `merge` | `merge` | Which credential planes are accepted. |
+| `secret` | string | unset | HMAC key and JWT fallback. **Required to serve**, minimum 16 characters; only `--print-config` tolerates an unset value. |
+| `tokens` | list of strings | `[]` | Static bearer tokens. |
+| `hmac_max_age_seconds` | integer | `600` | HMAC staleness window; `0` disables the check. |
+| `signed_url_ttl_seconds` | integer | `900` | TTL for v1 `archiveLocation` and v2 capability URLs. |
+| `jwt_secret` | string | `auth.secret` | HS256 secret for the Twirp JWT. |
+| `jwt_ttl_seconds` | integer | `300` | Self-minted Twirp JWT lifetime. |
+| `oidc_jwks_refresh_seconds` / `oidc_jwks_max_keys` / `oidc_jwks_ca_pem` | integer / integer / path | `1800` / `32` / platform roots | JWKS cache tuning. |
 
-`[auth.oidc."<issuer>"]` (see `docs/oidc.md`) and `[auth.runtime."<forge>"]` (see `docs/shared-cache.md` §3) are boot-only credential-plane tables. An enabled block of either is **tenant-yielding**, so the boot guard requires `auth.mode = "bearer"`. Cluster mode is allowed: peers carry the namespace on the wire and a mixed protocol version is refused (`docs/shared-cache.md` §8).
+`[auth.forge."<label>"]` groups a forge's planes in one block: `hmac_secret`, `runtime_secret`, `runtime_tenant_claim`, and `oidc_issuer` / `oidc_audiences` / `oidc_jwks_url` / `oidc_tenant_claim` / `oidc_require` / `oidc_leeway_seconds`. A forge block makes `auth.mode = "merge"` valid alongside tenant-yielding planes. See [hmac-tenancy.md](hmac-tenancy.md), [oidc.md](oidc.md) and [shared-cache.md](shared-cache.md#3-forge-runtime-tokens-plane-b). Legacy flat auth tables still boot with a deprecation warning.
+
+### `[storage.fs]`, `[[storage.instances]]`, `[storage.routes]`, `[[quota]]`
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `storage.fs.path` | path | `"/var/lib/cachette"` | Legacy local root; also the default control-DB directory. |
+| `storage.fs.min_free` | fraction / percent / bytesize | `0.2` | Free-space reserve shared by all instances. Accepts `0.2`, `"20%"`, or `"2GiB"` (1024-based). |
+| `storage.routes` | map namespace -> instance name | `{}` | Exact match, longest glob, `"*"`, then `default`. Reloadable on SIGHUP. |
+| `[[storage.instances]]` | array of tables | one `default` instance | Named roots; `name` and `type` (`fs`, `s3`, `webdav`, `copyparty`, `azure`, `ftp`, `sftp`) required in practice. |
+| `[[quota]]` | array of tables | unset | `scope` (`namespace` / `instance`), `target` (exact name or glob), `limit` (bytesize). Reloadable on SIGHUP. |
+| `[storage.cdc]` | table | disabled | `enabled`, `avg_chunk_bytes`, `backfill`, `backfill_delay_ms`. Per-instance `cdc` / `avg_chunk_bytes` override the global values. |
+
+One server owns one SQLite control database; instances are isolated by derived ids and accounting keys. Capabilities drive validation: CDC is refused on backends that cannot hold chunk manifests. Remote backends store whole blobs with a sparse local read-through cache. `https` endpoints require `ca_pem`; SFTP can pin its host key with `known_hosts_file`. See [multi-storage.md](multi-storage.md).
 
 ### `[cluster]`
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `enabled` | boolean | `false` | Off means a standalone node. |
-| `listen` | `host:port` | `"0.0.0.0:8081"` | Dedicated peer listener, bound only when `enabled = true`. Always TLS with the self-signed node identity; peer trust is a fingerprint pin. |
-| `node_id` | string | unset | Human label for the node; falls back to the identity fingerprint. |
-| `advertise_addr` | `host:port` | `cluster.listen` | Address peers dial for this node (the cluster listener). |
+| `listen` | `host:port` | `"0.0.0.0:8081"` | Dedicated mTLS peer listener, bound only when enabled. |
+| `node_id` | string | unset | Human label; the node's identity is the SPKI fingerprint of its Ed25519 key. |
+| `advertise_addr` | `host:port` | `cluster.listen` | Address peers dial for this node. |
 | `mdns` | boolean | `true` | Advertise and browse `_cachette._tcp.local.` on the local link. |
-| `seeds` | list of `host[:port]` | `[]` | Peers to contact directly. A missing port defaults to the `cluster.listen` port. |
-| `seed_fingerprints` | map `node_id -> hex` | `{}` | Pinned peer certificate fingerprints. |
-| `tiebreak` | `random` / `roundrobin` / `progressive` | `random` | How to break ties between equally least-loaded nodes. |
-| `cert_path` | path | `<storage.fs.path>/identity` | Identity directory. Must not equal `storage.fs.path`. |
-| `heartbeat_interval_seconds` | integer | `5` | How often this node heartbeats its peers. |
-| `peer_timeout_seconds` | integer | `15` | Peers that stop heartbeating within this window are treated as unhealthy. |
+| `seeds` | list of `host[:port]` | `[]` | Peers to contact directly; missing ports default to `cluster.listen`. |
+| `seed_fingerprints` | map name -> hex | `{}` | Pinned peer fingerprints; other peers are TOFU-admitted when clustering is on. |
+| `tiebreak` | `random` / `roundrobin` / `progressive` | `random` | Placement tie-break between equally loaded peers. |
+| `cert_path` | path | `<storage.fs.path>/identity` | Identity directory; must not equal the storage root. |
+| `heartbeat_interval_seconds` / `peer_timeout_seconds` | integer | `5` / `15` | Heartbeat cadence and peer staleness window. |
+
+The peer wire is protocol **3**; v2 peers receive `426 Upgrade Required`. Quota rules and per-instance usage ride on heartbeats as rule consensus, not an enforced shared budget. See [cluster.md](cluster.md).
 
 ### `[log]`
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `level` | `trace` / `debug` / `info` / `warn` / `error` | `info` | The default tracing filter. An explicitly set `RUST_LOG` still wins. |
-| `format` | `text` / `json` | `text` | `json` emits one JSON object per line for log shippers. |
-| `file` | path | unset | When set, cachette writes its own log file at this path (parent directories created, file appended to) instead of stderr. No supervisor redirection needed. |
+| `level` | `trace` / `debug` / `info` / `warn` / `error` | `info` | Default tracing filter; an explicit `RUST_LOG` wins. |
+| `format` | `text` / `json` | `text` | `json` emits one JSON object per line. |
+| `file` | path | unset | Write the log here instead of stderr; parents are created and the file appended to. |
 
 ## Environment overrides
 
@@ -101,43 +88,40 @@ Names use `CACHETTE__SECTION__KEY` with a double underscore between segments and
 
 | Shape | How to write it | Example |
 |---|---|---|
-| Scalar | the raw text | `CACHETTE__CACHE__MAX_SIZE="1024"` |
+| Scalar | the raw text | `CACHETTE__SERVER__MAX_SIZE="1024"` |
 | Boolean | `true` or `false` | `CACHETTE__CLUSTER__ENABLED="true"` |
-| Integer | an unsigned integer | `CACHETTE__V2__JWT_TTL_SECONDS="300"` |
+| Integer | an unsigned integer | `CACHETTE__AUTH__JWT_TTL_SECONDS="300"` |
 | List | comma-separated; spaces trimmed; empty items dropped | `CACHETTE__AUTH__TOKENS="token-one, token-two"` |
-| `min_free` | a number (fraction) or a string form | `CACHETTE__STORAGE__FS__MIN_FREE="20%"` |
-| Map | a JSON object of string values | `CACHETTE__CLUSTER__SEED_FINGERPRINTS='{"cache-a":"AA11","cache-b":"BB22"}'` |
+| `min_free` | a number or a string form | `CACHETTE__STORAGE__FS__MIN_FREE="20%"` |
+| Map | a JSON object of string values | `CACHETTE__CLUSTER__SEED_FINGERPRINTS='{"cache-a":"AA11"}'` |
 
-A variable with no section prefix that matches exactly one field name is also accepted, e.g. `CACHETTE__LISTEN` or `CACHETTE__ENABLED`. A `CACHETTE__*` variable that maps to no known key is a hard error naming the variable, while non-`CACHETTE` variables are ignored.
+A bare unique key matches across sections, e.g. `CACHETTE__LISTEN`. An unknown `CACHETTE__*` variable is a hard error naming it; non-`CACHETTE` variables are ignored.
 
 ```bash
-# A complete override set for a container, with no config file at all:
 export CACHETTE__SERVER__LISTEN="0.0.0.0:8080"
 export CACHETTE__SERVER__EXTERNAL_URL="https://cache.example.com"
+export CACHETTE__SERVER__DATA_PATH="/var/lib/cachette/state"
 export CACHETTE__STORAGE__FS__PATH="/var/lib/cachette"
 export CACHETTE__STORAGE__FS__MIN_FREE="2GiB"
-export CACHETTE__CACHE__MAX_SIZE="0"
-export CACHETTE__CACHE__EVICTION="lru"
+export CACHETTE__SERVER__MAX_SIZE="0"
 export CACHETTE__AUTH__MODE="merge"
 export CACHETTE__AUTH__SECRET="change-me-to-16-plus-chars"
-export CACHETTE__AUTH__TOKENS="token-one,token-two"
 export CACHETTE__LOG__LEVEL="info"
 ./cachette --print-config
 ```
 
 ## Validation rules
 
-- `auth.secret` must be set and at least 16 characters before the server will serve. `--print-config` bypasses this check.
-- `server.listen` must parse as `host:port` (IPv6 literals bracketed).
-- `cluster.listen` must parse as `host:port` (IPv6 literals bracketed).
-- `server.tls_cert` and `server.tls_key` must be set together.
-- `storage.fs.path` must not be empty.
-- `cache.reservation_ttl_seconds` must be greater than `0`.
-- `cluster.cert_path` must not equal `storage.fs.path`.
+- `auth.secret` must be set and at least 16 characters to serve; `--print-config` bypasses the check.
+- `server.listen` and `cluster.listen` must parse as `host:port` with bracketed IPv6 literals.
+- `server.tls_cert` and `server.tls_key` are set together or not at all.
+- `storage.fs.path` must not be empty; `cluster.cert_path` must not equal the storage root.
+- Duplicate instance names, unknown route targets and malformed quota rules are rejected with the offending name.
+- CDC requires a positive `avg_chunk_bytes`; `backfill_delay_ms` and `reservation_ttl_seconds` must be greater than zero.
 
 ## Inspecting the resolved configuration
 
-`--print-config` resolves the file and environment, applies derived defaults, and prints the result as JSON with every secret masked as `***` (`auth.secret`, each item of `auth.tokens`, and `v2.jwt_secret`):
+`--print-config` resolves the file and environment, applies derived defaults and prints JSON with every secret masked as `***`:
 
 ```bash
 ./cachette --config /etc/cachette/cachette.toml --print-config
@@ -145,23 +129,14 @@ export CACHETTE__LOG__LEVEL="info"
 
 ## Live reload
 
-`cachette serve` re-reads its config file on `SIGHUP` (Unix) without dropping connections or restarting the process. The reloaded values are applied in place on the next request; a load balancer and the cluster pick them up immediately.
+`cachette serve` re-reads its config file on `SIGHUP` (Unix) without dropping connections. Reloadable in place:
 
-Reloadable at runtime:
-
-- `[auth]` — `mode`, `secret`, `tokens`, `hmac_max_age_seconds`. Rotate a leaked admin secret by rewriting the file and sending `SIGHUP`; tokens minted (or HMAC signatures made) against the old secret are rejected from the next request onwards.
-- `[cache]` / `[storage.fs]` admission numbers read per request — `max_size`, `min_free`, `reservation_ttl_seconds`, `key_case`, `signed_url_ttl_seconds`, and `[server]` `max_chunk_bytes`.
+- `[auth]` policy and forge blocks, including secrets and tokens.
+- `[server]` admission knobs: `max_size`, `eviction`, `key_case`, `reservation_ttl_seconds`, `max_chunk_bytes`, `drain_grace_seconds`.
+- `[storage.routes]` and `[[quota]]` rules.
 - `[log] level` — the active tracing filter is swapped in place.
 
-Boot-only (restart to change):
-
-- `[server]` `listen`, `external_url`, `tls_*`, `drain_grace_seconds` — the listener and identity are already bound.
-- `[storage]` `backend` and `[storage.fs]` `path` — the backend is already open.
-- `[cluster]` — `enabled`, `mdns`, `seeds`, `seed_fingerprints`, `cert_path`, timeouts and thresholds; the peer table, TLS pins, and mDNS task are live.
-- `[v2]` `jwt_secret` / `jwt_ttl_seconds` and `[v1]` / `[v2]` protocol shape — these are wired into the router at boot.
-- `[auth.oidc]` and `[auth.runtime]` — the credential-plane verifiers are built at boot (`docs/oidc.md`, `docs/shared-cache.md` §3); a reloaded table is not swapped in.
-
-A malformed or invalid file is rejected and the previously loaded configuration stays in effect (fail-closed); the failure is logged at `warn`.
+Boot-only (restart to change): the listener, `data_path`, the instance set, cluster wiring, and the boot-installed OIDC and runtime verifiers. A reloaded verifier section that differs from the boot one warns until restart. A malformed or invalid file is rejected and the previous config stays in effect.
 
 ## A fuller example
 
@@ -169,40 +144,48 @@ A malformed or invalid file is rejected and the previously loaded configuration 
 [server]
 listen = "0.0.0.0:8080"
 external_url = "https://cache.example.com"
-
-[storage]
-backend = "fs"
-
-[storage.fs]
-path = "/var/lib/cachette"
-min_free = "2GiB"
-
-[cache]
+data_path = "/var/lib/cachette/state"
 max_size = 0
 eviction = "lru"
-key_case = "preserve"
 reservation_ttl_seconds = 3600
 
 [auth]
 mode = "merge"
 secret = "change-me-to-16-plus-chars"
-tokens = []
-hmac_max_age_seconds = 600
 
-[v1]
-signed_url_ttl_seconds = 900
+[auth.forge."ci"]
+hmac_secret = "forge-secret-16-plus-chars"
 
-[v2]
-jwt_ttl_seconds = 300
+[storage.fs]
+path = "/var/lib/cachette"
+min_free = "2GiB"
+
+[storage.routes]
+"ci|*" = "archive"
+
+[storage.cdc]
+enabled = true
+
+[[storage.instances]]
+name = "default"
+type = "fs"
+path = "/var/lib/cachette"
+
+[[storage.instances]]
+name = "archive"
+type = "fs"
+path = "/mnt/archive/cachette"
+
+[[quota]]
+scope = "namespace"
+target = "*"
+limit = "20GiB"
 
 [cluster]
 enabled = false
-mdns = true
-seeds = []
-seed_fingerprints = {}
+listen = "0.0.0.0:8081"
 
 [log]
 level = "info"
 format = "text"
 ```
-</content> </invoke>
