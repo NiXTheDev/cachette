@@ -51,8 +51,10 @@ services:
       # CACHETTE__CLUSTER__ADVERTISE_ADDR: "cachette:8081"
       # CACHETTE__CLUSTER__SEEDS: "cachette-node2:8081"
     volumes:
-      # Mounted config (same shape as the image's baked-in demo config):
-      - ./cachette.example.toml:/etc/cachette/cachette.toml:ro
+      # Mounted config (same shape as the image's baked-in demo config).
+      # Not read-only: doctor --migrate/--migrate-config write beside the
+      # config, and server.data_path defaults to the config's directory.
+      - ./cachette.example.toml:/etc/cachette/cachette.toml
       # TLS material for [server] tls_cert / tls_key (uncomment when configured):
       # - ./tls:/etc/cachette/tls:ro
       # Persistent blob storage ([storage.fs] path = /var/lib/cachette):
