@@ -123,13 +123,15 @@ fn compute_mac(secret: &str, repo: &str, run: &str, ts: i64, isolation: &str) ->
         .collect()
 }
 
-/// A fresh, valid `Forgejo-Cache-*` header set.
-fn hmac_headers() -> Vec<(String, String)> {
+/// A fresh, valid `Forgejo-Cache-*` header set. The replay guard rejects an
+/// exact header tuple twice, so cases that send HMAC more than once use
+/// distinct run numbers.
+fn hmac_headers(run: &str) -> Vec<(String, String)> {
     let ts = now_secs();
-    let mac = compute_mac(SECRET, REPO, RUN, ts, ISOLATION);
+    let mac = compute_mac(SECRET, REPO, run, ts, ISOLATION);
     vec![
         (String::from("forgejo-cache-repo"), String::from(REPO)),
-        (String::from("forgejo-cache-runnumber"), String::from(RUN)),
+        (String::from("forgejo-cache-runnumber"), String::from(run)),
         (String::from("forgejo-cache-timestamp"), ts.to_string()),
         (String::from("forgejo-cache-mac"), mac),
     ]
@@ -262,6 +264,7 @@ async fn start_server(root: &Path, mode: AuthMode, pki: &Pki, peers: PeerPins) -
         mode,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![STATIC_TOKEN.to_owned()],
         cluster_enabled: false,
     });
@@ -340,8 +343,10 @@ async fn hmac_mode_gate_over_tls() {
     let addr = start_server(root.path(), AuthMode::Hmac, &pki, no_pins()).await;
     let anon = client_config(&pki, None);
     let peer = client_config(&pki, Some((&pki.peer_cert, &pki.peer_key)));
-    let hmac_owned = hmac_headers();
-    let hmac = as_refs(&hmac_owned);
+    let first = hmac_headers("1");
+    let second = hmac_headers("2");
+    let hmac = as_refs(&first);
+    let hmac_again = as_refs(&second);
 
     // C1
     let (status, body) = request(addr, anon.clone(), "GET", ARTIFACTCACHE_PROBE, &[]).await;
@@ -352,7 +357,7 @@ async fn hmac_mode_gate_over_tls() {
     assert_auth_passed(status, &body, "C2 hmac/valid-hmac");
 
     // C3
-    let (status, body) = request(addr, peer.clone(), "GET", ARTIFACTCACHE_PROBE, &hmac).await;
+    let (status, body) = request(addr, peer.clone(), "GET", ARTIFACTCACHE_PROBE, &hmac_again).await;
     assert_auth_passed(status, &body, "C3 hmac/valid-hmac+peer-cert");
 
     // C4 — a client certificate is not a v1 credential.
@@ -394,7 +399,7 @@ async fn bearer_mode_gate_over_tls() {
     assert_auth_passed(status, &body, "C7 bearer/valid-token+peer-cert");
 
     // bearer mode rejects a valid HMAC.
-    let hmac_owned = hmac_headers();
+    let hmac_owned = hmac_headers(RUN);
     let hmac = as_refs(&hmac_owned);
     let (status, body) = request(addr, anon, "GET", ARTIFACTCACHE_PROBE, &hmac).await;
     assert_auth_rejected(status, &body, "bearer mode rejects hmac");
@@ -408,8 +413,10 @@ async fn merge_mode_accepts_hmac_and_bearer_on_one_server() {
     let addr = start_server(root.path(), AuthMode::Merge, &pki, no_pins()).await;
     let anon = client_config(&pki, None);
     let peer = client_config(&pki, Some((&pki.peer_cert, &pki.peer_key)));
-    let hmac_owned = hmac_headers();
-    let hmac = as_refs(&hmac_owned);
+    let first = hmac_headers("1");
+    let second = hmac_headers("2");
+    let hmac = as_refs(&first);
+    let hmac_again = as_refs(&second);
 
     // C8
     let (status, body) = request(addr, anon.clone(), "GET", ARTIFACTCACHE_PROBE, &[]).await;
@@ -442,7 +449,7 @@ async fn merge_mode_accepts_hmac_and_bearer_on_one_server() {
     assert_auth_rejected(status, &body, "C11 merge/wrong-bearer");
 
     // C12 — HMAC passes while presenting a peer certificate too.
-    let (status, body) = request(addr, peer, "GET", ARTIFACTCACHE_PROBE, &hmac).await;
+    let (status, body) = request(addr, peer, "GET", ARTIFACTCACHE_PROBE, &hmac_again).await;
     assert_auth_passed(status, &body, "C12 merge/valid-hmac+peer-cert");
 }
 

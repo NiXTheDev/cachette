@@ -220,6 +220,8 @@ pub struct AuthConfig {
     pub tokens: Vec<String>,
     /// 0 = disabled (GitHub parity, M14).
     pub hmac_max_age_seconds: u64,
+    /// Future clock-skew tolerance for HMAC timestamps (seconds).
+    pub hmac_leeway_seconds: u64,
     /// OIDC RS256 bearer acceptance (v1.1); `None` = table absent = disabled.
     pub oidc: Option<OidcConfig>,
     /// Forge runtime-token acceptance (v1.2 Plane B,
@@ -249,6 +251,7 @@ impl Default for AuthConfig {
             secret_file: None,
             tokens: Vec::new(),
             hmac_max_age_seconds: 600,
+            hmac_leeway_seconds: 5,
             oidc: None,
             runtime: BTreeMap::new(),
             forge: BTreeMap::new(),

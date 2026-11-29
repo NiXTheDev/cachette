@@ -461,7 +461,7 @@ fn state_with(config: &Config, root: &Path) -> AppState {
 async fn register_store_token(state: &AppState) {
     state
         .tokens
-        .register(STORE_TOKEN)
+        .register(STORE_TOKEN, Default::default())
         .await
         .expect("register token");
 }

@@ -182,6 +182,8 @@ pub struct AppState {
     /// Dynamic bearer-token store (plan task 15): sqlite-backed register/
     /// revoke, shared with the storage backend's database file.
     pub tokens: Arc<TokenStore>,
+    /// HMAC replay guard, process-local and reload-independent.
+    pub replay: Arc<crate::auth::replay::ReplayGuard>,
     /// Auth policy snapshot (plan task 15): per-request mode resolution for
     /// the v1 artifactcache routes plus the admin register/revoke gate.
     ///
@@ -260,6 +262,7 @@ impl AppState {
             peers: Arc::new(PeerPins::default()),
             peer_table: Arc::new(PeerTable::new()),
             tokens: Arc::new(TokenStore::open_memory().expect("in-memory token store")),
+            replay: Arc::new(crate::auth::replay::ReplayGuard::default()),
             auth: Arc::new(RwLock::new(Arc::new(AuthPolicy::default()))),
             oidc: Arc::new(RwLock::new(OidcRuntime::default())),
             runtime: Arc::new(RwLock::new(None)),

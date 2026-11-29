@@ -38,6 +38,8 @@ Unknown keys, unknown `CACHETTE__*` variables, wrong types, and values outside t
 | `secret_file` | path | unset | Read the HMAC key from this file instead of `secret`; relative paths resolve against the config file's directory. Trailing CR/LF is stripped. XOR with `secret`: setting both is a hard error. |
 | `tokens` | list of strings | `[]` | Static bearer tokens. |
 | `hmac_max_age_seconds` | integer | `600` | HMAC staleness window; `0` disables the check. |
+| `hmac_leeway_seconds` | integer | `5` | Future clock-skew tolerance for HMAC timestamps. |
+| `secret_file` / `jwt_secret_file` | path | unset | Read the HMAC/Twirp key from a file; exclusive with the inline key. |
 | `signed_url_ttl_seconds` | integer | `900` | TTL for v1 `archiveLocation` and v2 capability URLs. |
 | `jwt_secret` | string | `auth.secret` | HS256 secret for the Twirp JWT. Mutually exclusive with `jwt_secret_file`. |
 | `jwt_secret_file` | path | unset | Read the Twirp JWT key from this file instead of `jwt_secret`; same XOR rule and path resolution as `secret_file`. |

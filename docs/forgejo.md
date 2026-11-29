@@ -91,7 +91,7 @@ The signed payload is:
 <repo>><run>><timestamp>><writeIsolationKey>
 ```
 
-Verification fails closed: any missing header, an unparseable timestamp, bad hex, or a MAC mismatch is rejected. A timestamp more than 5 seconds in the future is rejected, and a signature older than `auth.hmac_max_age_seconds` is rejected (unless that is `0`).
+Verification fails closed: any missing header, an unparseable timestamp, bad hex, a MAC mismatch, or an exact replay of a recently seen signed tuple is rejected. A timestamp more than `auth.hmac_leeway_seconds` (default 5) in the future is rejected, and a signature older than `auth.hmac_max_age_seconds` is rejected (unless that is `0`).
 
 ## Endpoints the runner uses
 
@@ -108,7 +108,7 @@ The download is fetched without an `Authorization` header: the signed `archiveLo
 
 ## Troubleshooting
 
-- **`401 authentication required`** - the runner's `cache.secret` does not match `auth.secret`, the HMAC headers are missing, or the timestamp is stale (raise `hmac_max_age_seconds` if your clocks drift).
+- **`401 authentication required`** - the runner's `cache.secret` does not match `auth.secret`, the HMAC headers are missing, or the timestamp is stale (raise `hmac_max_age_seconds` or `hmac_leeway_seconds` if your clocks drift).
 - **`403 invalid or expired url`** - the runner followed an `archiveLocation` whose TTL (`v1.signed_url_ttl_seconds`) elapsed, or the URL was altered.
 - **`404` on a cache save/restore** - the runner is not reaching cachette's `/_apis/artifactcache/*` paths; confirm `external_server` has no trailing path segment.
 - **TLS failures** - the main listener is plaintext HTTP by default; enable TLS with `tls_cert`/`tls_key` (a CA-trusted pair), or terminate TLS at the reverse proxy. The self-served identity certificate exists only on the separate `[cluster] listen` port, which runners never use.

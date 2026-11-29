@@ -147,6 +147,12 @@ pub static SECTIONS: &[Section] = &[
                 comment: "0 disables the staleness check",
             },
             Field {
+                key: "hmac_leeway_seconds",
+                default: "5",
+                form: Form::Required,
+                comment: "future clock-skew tolerance for HMAC timestamps",
+            },
+            Field {
                 key: "signed_url_ttl_seconds",
                 default: "900",
                 form: Form::Required,

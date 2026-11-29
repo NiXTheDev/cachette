@@ -15,6 +15,7 @@ pub mod jwks;
 pub mod jwks_cache;
 pub mod jwt;
 pub mod oidc;
+pub mod replay;
 pub mod runtime;
 pub mod tokens;
 pub mod urls;
@@ -85,6 +86,8 @@ pub struct AuthPolicy {
     pub mode: AuthMode,
     pub secret: Option<String>,
     pub hmac_max_age_seconds: u64,
+    /// Future clock-skew tolerance for HMAC timestamps.
+    pub hmac_leeway_seconds: u64,
     pub static_tokens: Vec<String>,
     pub cluster_enabled: bool,
     /// v1.3 `(forge, hmac_secret)` pairs from `[auth.<forge>]` blocks. A
@@ -99,6 +102,7 @@ impl AuthPolicy {
             mode: config.auth.mode,
             secret: config.auth.secret.clone(),
             hmac_max_age_seconds: config.auth.hmac_max_age_seconds,
+            hmac_leeway_seconds: config.auth.hmac_leeway_seconds,
             static_tokens: config.auth.tokens.clone(),
             cluster_enabled: config.cluster.enabled,
             forge_hmac_secrets: config
@@ -122,6 +126,7 @@ impl Default for AuthPolicy {
             mode: AuthMode::Merge,
             secret: None,
             hmac_max_age_seconds: 600,
+            hmac_leeway_seconds: 5,
             static_tokens: Vec::new(),
             cluster_enabled: false,
             forge_hmac_secrets: Vec::new(),
@@ -162,11 +167,11 @@ pub async fn require_auth(
     // signed repo becomes the tenant. Legacy single-secret HMAC stays
     // single-tenant. Bearer is consulted only when HMAC did not authorize.
     let hmac_identity = matches!(policy.mode, AuthMode::Hmac | AuthMode::Merge)
-        .then(|| hmac::verify_tenant(&policy, request.headers()))
+        .then(|| hmac::verify_tenant(&policy, request.headers(), &state.replay))
         .flatten();
     let legacy_hmac = hmac_identity.is_none()
         && matches!(policy.mode, AuthMode::Hmac | AuthMode::Merge)
-        && hmac::verify(&policy, request.headers());
+        && hmac::verify(&policy, request.headers(), &state.replay);
     let namespace = if let Some((forge, tenant)) = hmac_identity {
         Some(Namespace(format!("{forge}|{tenant}")))
     } else if legacy_hmac {

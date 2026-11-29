@@ -63,6 +63,7 @@ const FIELDS: &[Field] = &[
     field(&["auth"], "secret_file", Kind::Str),
     field(&["auth"], "tokens", Kind::StrList),
     field(&["auth"], "hmac_max_age_seconds", Kind::U64),
+    field(&["auth"], "hmac_leeway_seconds", Kind::U64),
     field(&["auth"], "signed_url_ttl_seconds", Kind::U64),
     field(&["auth"], "jwt_secret", Kind::Str),
     field(&["auth"], "jwt_secret_file", Kind::Str),

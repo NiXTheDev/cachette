@@ -25,7 +25,7 @@ use std::sync::atomic::Ordering;
 
 use axum::Json;
 use axum::Router;
-use axum::body::HttpBody;
+use axum::body::{HttpBody, to_bytes};
 use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, request::Parts};
 use axum::middleware::{self, Next};
@@ -72,6 +72,7 @@ pub fn router(state: AppState) -> Router {
     let admin_routes = Router::new()
         .route("/_internal/register", post(register_token))
         .route("/_internal/revoke", post(revoke_token))
+        .route("/_internal/tokens", get(list_tokens))
         .route("/_internal/cluster", get(cluster_status))
         .route("/_internal/cluster/peers/add", post(peer_add))
         .route("/_internal/cluster/peers/remove", post(peer_remove))
@@ -431,10 +432,44 @@ struct HeartbeatBody {
     ts: i64,
 }
 
-/// Query parameter for the admin token routes: `?token=<token>`.
+/// Query parameter for the admin token routes. Kept for compatibility; new
+/// callers should use a body or the `X-Cachette-Token` header so the secret
+/// never lands in proxy access logs.
 #[derive(serde::Deserialize)]
 struct TokenParams {
     token: Option<String>,
+}
+
+/// JSON body for the admin token routes.
+#[derive(serde::Deserialize, Default)]
+struct TokenBody {
+    token: Option<String>,
+    expires_in_seconds: Option<i64>,
+    scope: Option<String>,
+    tenant: Option<String>,
+    all: bool,
+}
+
+const TOKEN_HEADER: &str = "x-cachette-token";
+
+/// Parse the optional JSON body of a token admin route. An empty body means
+/// no body fields, so the query/header forms keep working.
+async fn token_body(request: Request) -> TokenBody {
+    let (_, body) = request.into_parts();
+    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
+    if bytes.is_empty() {
+        TokenBody::default()
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+}
+
+fn warn_query_token(params: &TokenParams) {
+    if params.token.is_some() {
+        tracing::warn!(
+            "token passed in the query string; use a JSON body or X-Cachette-Token instead"
+        );
+    }
 }
 
 /// `POST /_internal/register?token=<token>` — mint a dynamic bearer token.
@@ -442,16 +477,39 @@ struct TokenParams {
 async fn register_token(
     State(state): State<AppState>,
     Query(params): Query<TokenParams>,
+    headers: HeaderMap,
     request: Request,
 ) -> Response {
     if !admin_authorized(&state, &request) {
         return ApiError::Unauthorized(String::from("authentication required")).into_response();
     }
-    let Some(token) = params.token.filter(|token| !token.is_empty()) else {
-        return ApiError::BadRequest(String::from("token query parameter is required"))
-            .into_response();
+    warn_query_token(&params);
+    let body = token_body(request).await;
+    let token = params
+        .token
+        .or_else(|| {
+            headers
+                .get(TOKEN_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        })
+        .or(body.token.clone())
+        .filter(|token| !token.is_empty());
+    let Some(token) = token else {
+        return ApiError::BadRequest(String::from(
+            "token is required in the body, X-Cachette-Token, or ?token=",
+        ))
+        .into_response();
     };
-    match state.tokens.register(&token).await {
+    let opts = crate::auth::tokens::RegisterOptions {
+        expires_at: body
+            .expires_in_seconds
+            .filter(|ttl| *ttl > 0)
+            .map(|ttl| auth::now_secs() + ttl),
+        scope: body.scope,
+        tenant: body.tenant,
+    };
+    match state.tokens.register(&token, opts).await {
         Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
         Err(err) => {
             tracing::error!(error = %err, "token register failed");
@@ -465,19 +523,57 @@ async fn register_token(
 async fn revoke_token(
     State(state): State<AppState>,
     Query(params): Query<TokenParams>,
+    headers: HeaderMap,
     request: Request,
 ) -> Response {
     if !admin_authorized(&state, &request) {
         return ApiError::Unauthorized(String::from("authentication required")).into_response();
     }
-    let Some(token) = params.token.filter(|token| !token.is_empty()) else {
-        return ApiError::BadRequest(String::from("token query parameter is required"))
-            .into_response();
+    warn_query_token(&params);
+    let body = token_body(request).await;
+    if body.all {
+        return match state.tokens.revoke_all().await {
+            Ok(()) => Json(serde_json::json!({"ok": true, "all": true})).into_response(),
+            Err(err) => {
+                tracing::error!(error = %err, "token revoke-all failed");
+                ApiError::Internal.into_response()
+            }
+        };
+    }
+    let token = params
+        .token
+        .or_else(|| {
+            headers
+                .get(TOKEN_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        })
+        .or(body.token.clone())
+        .filter(|token| !token.is_empty());
+    let Some(token) = token else {
+        return ApiError::BadRequest(String::from(
+            "token is required in the body, X-Cachette-Token, or ?token=; set all=true to revoke everything",
+        ))
+        .into_response();
     };
     match state.tokens.revoke(&token).await {
         Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
         Err(err) => {
             tracing::error!(error = %err, "token revoke failed");
+            ApiError::Internal.into_response()
+        }
+    }
+}
+
+/// `GET /_internal/tokens` — list registered tokens with digests masked.
+async fn list_tokens(State(state): State<AppState>, request: Request) -> Response {
+    if !admin_authorized(&state, &request) {
+        return ApiError::Unauthorized(String::from("authentication required")).into_response();
+    }
+    match state.tokens.list().await {
+        Ok(tokens) => Json(serde_json::json!({ "tokens": tokens })).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "token list failed");
             ApiError::Internal.into_response()
         }
     }

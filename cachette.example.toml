@@ -22,6 +22,7 @@ secret = "CHANGE_ME_MIN_16_CHARS" # HMAC key (minimum 16 characters); exclusive 
 # secret_file = "/etc/cachette/hmac.secret" # read HMAC key from a file instead of secret (xor)
 # tokens = [] # static bearer tokens
 hmac_max_age_seconds = 600 # 0 disables the staleness check
+hmac_leeway_seconds = 5 # future clock-skew tolerance for HMAC timestamps
 signed_url_ttl_seconds = 900 # v1/v2 capability URL lifetime
 # jwt_secret = "CHANGE_ME_MIN_16_CHARS" # falls back to [auth] secret; exclusive with jwt_secret_file
 # jwt_secret_file = "/etc/cachette/jwt.secret" # read Twirp JWT key from a file instead of jwt_secret (xor)

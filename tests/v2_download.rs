@@ -55,6 +55,7 @@ fn state() -> (AppState, Arc<MemoryStorage>) {
         mode: AuthMode::Merge,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![STATIC_TOKEN.to_owned()],
         cluster_enabled: false,
     });

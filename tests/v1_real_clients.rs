@@ -753,6 +753,7 @@ fn fixture_state(storage_dir: &Path, jwt: &str, base: &str) -> AppState {
         mode: AuthMode::Merge,
         secret: Some(FIXTURE_SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![FIXTURE_TOKEN.to_owned(), jwt.to_owned()],
         cluster_enabled: false,
     });

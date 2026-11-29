@@ -242,6 +242,14 @@ pub enum TokenCommand {
         #[command(subcommand)]
         kind: Option<MintKind>,
     },
+    /// List registered dynamic bearer tokens (digests masked).
+    List,
+    /// Revoke one dynamic token, or all of them with --all.
+    Revoke {
+        token: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 /// Which token kind `token mint` produces.

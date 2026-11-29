@@ -104,6 +104,7 @@ async fn fixture_state() -> AppState {
         mode: AuthMode::Bearer,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![TOKEN.to_owned()],
         cluster_enabled: false,
     });
@@ -123,6 +124,7 @@ async fn sized_state(max_size: u64) -> (AppState, Arc<MemoryStorage>) {
         mode: AuthMode::Bearer,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![TOKEN.to_owned()],
         cluster_enabled: false,
     });
@@ -139,6 +141,7 @@ async fn hmac_state(cluster_enabled: bool) -> AppState {
         mode: AuthMode::Hmac,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: Vec::new(),
         cluster_enabled,
     });
@@ -599,6 +602,7 @@ async fn fs_state() -> (AppState, TempDir) {
         mode: AuthMode::Bearer,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![TOKEN.to_owned()],
         cluster_enabled: false,
     });
@@ -615,6 +619,7 @@ async fn fs_state_with_fs() -> (AppState, Arc<FsStorage>, TempDir) {
         mode: AuthMode::Bearer,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![TOKEN.to_owned()],
         cluster_enabled: false,
     });

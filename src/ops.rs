@@ -630,36 +630,57 @@ async fn seed_reachable(seed: &str) -> bool {
 /// `cachette token <kind>` — mint tokens for the configured secret (plan
 /// task 46); kind `buildx-jwt` mints the buildx `type=gha` bearer JWT.
 fn token(action: &TokenCommand, config: &Config) -> Result<i32, Box<dyn Error>> {
-    let TokenCommand::Mint {
-        scope,
-        repo,
-        run,
-        kind,
-    } = action;
-    let secret = config
-        .auth
-        .secret
-        .as_deref()
-        .ok_or("auth.secret is not set; nothing to mint with")?;
-    match kind.as_ref() {
-        Some(MintKind::BuildxJwt { exp }) => {
-            let ttl = parse_duration(exp).map_err(invalid_input)?;
-            let now = crate::auth::now_secs();
-            let jwt = mint_buildx_jwt(secret, ttl, now)?;
-            println!("{jwt}");
-            eprintln!(
-                "# HS256 bearer for buildx type=gha / @actions/cache: ac=\"[]\", exp=now+{ttl}s, nbf=now-5s"
-            );
-            eprintln!(
-                "# export it as the forge secret / ACTIONS_RUNTIME_TOKEN; the server verifies"
-            );
-            eprintln!("# its signature against [auth].secret, so no [auth] tokens entry is needed");
-            eprintln!(
-                "# (auth.mode = \"bearer\" or \"merge\"; hmac mode never looks at bearer tokens)"
-            );
+    match action {
+        TokenCommand::List => {
+            let body = block_on(admin_request(config, "GET", "/_internal/tokens", None))?;
+            println!("{body}");
+            return Ok(0);
         }
-        Some(MintKind::Hmac { scope, repo, run }) => print_hmac(secret, scope, repo, *run),
-        None => print_hmac(secret, scope, repo, *run),
+        TokenCommand::Revoke { token, all } => {
+            let payload = serde_json::json!({ "token": token, "all": all }).to_string();
+            let body = block_on(admin_request(
+                config,
+                "POST",
+                "/_internal/revoke",
+                Some(payload),
+            ))?;
+            println!("{body}");
+            return Ok(0);
+        }
+        TokenCommand::Mint {
+            scope,
+            repo,
+            run,
+            kind,
+        } => {
+            let secret = config
+                .auth
+                .secret
+                .as_deref()
+                .ok_or("auth.secret is not set; nothing to mint with")?;
+            match kind.as_ref() {
+                Some(MintKind::BuildxJwt { exp }) => {
+                    let ttl = parse_duration(exp).map_err(invalid_input)?;
+                    let now = crate::auth::now_secs();
+                    let jwt = mint_buildx_jwt(secret, ttl, now)?;
+                    println!("{jwt}");
+                    eprintln!(
+                        "# HS256 bearer for buildx type=gha / @actions/cache: ac=\"[]\", exp=now+{ttl}s, nbf=now-5s"
+                    );
+                    eprintln!(
+                        "# export it as the forge secret / ACTIONS_RUNTIME_TOKEN; the server verifies"
+                    );
+                    eprintln!(
+                        "# its signature against [auth].secret, so no [auth] tokens entry is needed"
+                    );
+                    eprintln!(
+                        "# (auth.mode = \"bearer\" or \"merge\"; hmac mode never looks at bearer tokens)"
+                    );
+                }
+                Some(MintKind::Hmac { scope, repo, run }) => print_hmac(secret, scope, repo, *run),
+                None => print_hmac(secret, scope, repo, *run),
+            }
+        }
     }
     Ok(0)
 }

@@ -119,7 +119,7 @@ Compact view; [docs/configuration.md](docs/configuration.md) has the full refere
 | `auth` | `mode` | `hmac`, `bearer`, `merge` | `merge` |
 | `auth` | `secret`, `secret_file` | 16+ character HMAC key, or file path; exclusive | unset |
 | `auth` | `tokens` | list of static bearer tokens | `[]` |
-| `auth` | `hmac_max_age_seconds`, `signed_url_ttl_seconds` | seconds (`0` disables staleness) | `600`, `900` |
+| `auth` | `hmac_max_age_seconds`, `hmac_leeway_seconds`, `signed_url_ttl_seconds` | seconds (`0` disables staleness) | `600`, `5`, `900` |
 | `auth` | `jwt_secret`, `jwt_secret_file`, `jwt_ttl_seconds` | Twirp HS256 key (or file; exclusive) and TTL | falls back to `auth.secret`, `300` |
 | `auth.forge."<label>"` | `hmac_secret`/`hmac_secret_file`, `runtime_secret`, `oidc_*` | all planes for one forge in one block | unset |
 | `cluster` | `enabled`, `node_id`, `listen`, `advertise_addr` | standalone flag, label, mTLS peer listener, dial address | `false`, unset, `0.0.0.0:8081`, `cluster.listen` |
@@ -164,6 +164,8 @@ Commands:
   token mint
     hmac              Print a Forgejo artifactcache HMAC token for the secret
     buildx-jwt        Print a JWT to use with buildx cache exports
+  token list          List dynamic bearer tokens (digests masked)
+  token revoke        Revoke one token, or --all
   cluster status      Print duf-style peer + per-instance tables from a running server
   cluster peer list   Inspect the live peer table (--watch[=INTERVAL])
   cluster peer add/remove/edit

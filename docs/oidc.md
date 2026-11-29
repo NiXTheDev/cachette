@@ -14,7 +14,7 @@ With OIDC verification those consumers can instead present a **short-lived JWT i
 `src/auth/mod.rs::require_auth` resolves mode (`hmac` / `bearer` / `merge`) and bears the request through:
 
 - `auth::hmac::verify` - Forgejo `Forgejo-Cache-*` headers, staleness window from `[auth] hmac_max_age_seconds`;
-- `auth::bearer::verify` - static `[auth] tokens` (constant-time compare), the sqlite `TokenStore` (`/_internal/register` / `revoke`), or a self-minted HS256 JWT verified by signature against `[auth].secret` (the `cachette token mint buildx-jwt` shape; the server holds the key it was signed with, so no `[auth] tokens` listing is required).
+- `auth::bearer::verify` - static `[auth] tokens` (constant-time compare), the sqlite `TokenStore` (`/_internal/register`, `/revoke`, `/tokens`; digests only, with expiry and last-used tracking), or a self-minted HS256 JWT verified by signature against `[auth].secret` (the `cachette token mint buildx-jwt` shape; the server holds the key it was signed with, so no `[auth] tokens` listing is required).
 
 `auth::jwt.rs` mints/validates our **self-issued HS256** shape. That primitive is unrelated to OIDC and stays as is: it serves the v1 bearer gate (verified by signature, no static listing), the v2 Twirp gate, and `ops::mint` for `ACTIONS_RUNTIME_TOKEN`, all of which must keep speaking the go-actions-cache shape.
 
