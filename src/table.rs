@@ -151,6 +151,9 @@ impl SortKey {
 pub struct Cell {
     text: String,
     color: Option<Color>,
+    /// Increasingly short forms of the same value, tried in order when the
+    /// column is narrower than `text` (e.g. `GiB` -> `GB` -> `G`).
+    fallbacks: Vec<String>,
 }
 
 impl Cell {
@@ -159,6 +162,7 @@ impl Cell {
         Self {
             text: text.into(),
             color: None,
+            fallbacks: Vec::new(),
         }
     }
 
@@ -167,6 +171,17 @@ impl Cell {
         Self {
             text: text.into(),
             color: Some(color),
+            fallbacks: Vec::new(),
+        }
+    }
+
+    /// A cell with shorter alternatives, from least to most compact.
+    #[must_use]
+    pub fn adaptive(text: impl Into<String>, fallbacks: Vec<String>, color: Option<Color>) -> Self {
+        Self {
+            text: text.into(),
+            color,
+            fallbacks,
         }
     }
 }
@@ -195,8 +210,14 @@ pub struct Table {
     pub rows: Vec<Row>,
     /// Right-align flags, one per column.
     pub right: Vec<bool>,
-    /// Free-form columns allowed to shrink first when the terminal is narrow.
-    pub dynamic: Vec<usize>,
+    /// Minimum width of each column. The usage bar keeps enough room for a
+    /// 5-cell bar, a space and a 4-character percentage.
+    pub min_widths: Vec<usize>,
+    /// Columns to shrink first when the terminal is narrow: identity before
+    /// name before sizes. The last entry is the most eagerly shrunk.
+    pub shrink_order: Vec<usize>,
+    /// Columns that absorb spare width so the table fills the terminal.
+    pub expand: Vec<usize>,
 }
 
 /// `--sort` options for both tables of a status render.
@@ -208,19 +229,47 @@ pub struct Options {
 }
 
 /// duf's ASCII bar: whole `#`, a half-cell `#` for the remainder, then `.`.
+/// `decimals` is chosen by the caller from available terminal width: 0 gives
+/// the narrow `[...] 0%` form, 1-2 add precision when there is room.
 #[must_use]
-pub fn usage_bar(percent: f64, width: usize) -> String {
-    let width = width.max(1);
-    let value = percent.clamp(0.0, 100.0) / 100.0 * width as f64;
+pub fn percent_text(percent: f64, decimals: usize) -> String {
+    let shown = percent.clamp(0.0, 100.0);
+    // Integer formatting uses half-up: a value exactly between two integers
+    // has no further decimal to disambiguate, so round away from zero rather
+    // than relying on Rust's ties-to-even.
+    let whole = if shown.fract() == 0.5 {
+        shown.ceil() as u64
+    } else {
+        shown.round() as u64
+    };
+    if decimals == 0 {
+        format!("{whole}%")
+    } else {
+        format!("{shown:.*}%", decimals)
+    }
+}
+
+pub fn usage_bar(percent: f64, width: usize, decimals: usize) -> String {
+    let shown = percent.clamp(0.0, 100.0);
+    let reading = percent_text(shown, decimals);
+    // With no room for a bar at all, the percentage alone still carries the
+    // reading.
+    if width == 0 {
+        return reading;
+    }
+    let value = shown / 100.0 * width as f64;
     let filled = value.floor() as usize;
     let half = value - filled as f64 >= 0.5 && filled < width;
     let empty = width.saturating_sub(filled + usize::from(half));
+    // The shortest barred form is `[...] 0%` (8 columns); each extra decimal
+    // costs one or two more, which the caller only asks for when the terminal
+    // is wide enough.
     format!(
-        "[{}{}{}] {:>5.1}%",
+        "[{}{}{}] {}",
         "#".repeat(filled),
         if half { "#" } else { "" },
         ".".repeat(empty),
-        percent
+        reading,
     )
 }
 
@@ -268,13 +317,19 @@ fn display_width(text: &str) -> usize {
     text.chars().map(char_width).sum()
 }
 
-/// Keep every row on one line: truncate with an ellipsis rather than wrapping
-/// a long node name or fingerprint into a second row.
-fn fit_cell(text: &str, width: usize) -> String {
+/// Keep every row on one line: try the cell's shorter forms first, then
+/// truncate the shortest one with an ellipsis as a last resort.
+fn fit_cell(cell: &Cell, width: usize) -> String {
     let width = width.max(1);
-    if display_width(text) <= width {
-        return text.to_owned();
+    if display_width(&cell.text) <= width {
+        return cell.text.clone();
     }
+    for short in &cell.fallbacks {
+        if display_width(short) <= width {
+            return short.clone();
+        }
+    }
+    let text = cell.fallbacks.last().unwrap_or(&cell.text);
     let limit = width - 1;
     let mut fitted = String::new();
     let mut used = 0;
@@ -347,39 +402,29 @@ pub fn print_table(mut table: Table, opts: &Options) {
     // `w + 2` per column, and a 3-char (` │ `) separator between columns.
     let line_width = |widths: &[usize]| widths.iter().sum::<usize>() + 3 * widths.len() + 1;
     let max_width = terminal_width();
+    // Shrink in the order the caller declared: identity first, then the
+    // usage bar, then the name, and only then the numeric size columns.
+    // `shrink_order` is most-eager first, so take its first shrinkable entry.
     while line_width(&widths) > max_width {
-        let Some(index) = table
-            .dynamic
-            .iter()
-            .copied()
-            .find(|index| widths.get(*index).is_some_and(|width| *width > 6))
-        else {
+        let Some(&index) = table.shrink_order.iter().find(|&&index| {
+            widths.get(index).copied().unwrap_or(0)
+                > table.min_widths.get(index).copied().unwrap_or(1)
+        }) else {
             break;
         };
         widths[index] -= 1;
     }
-    // duf also grows the free-form columns into spare width, so the table
-    // fills the terminal instead of hugging its content. The first dynamic
-    // column (node/instance name) gets twice the share of the others.
+    // Grow the variable columns into spare width so the table fills the
+    // terminal; narrow terminals hit the shrink path above instead.
     let spare = max_width.saturating_sub(line_width(&widths));
-    if spare > 0 {
-        let weights: Vec<f64> = match table.dynamic.len() {
-            0 => Vec::new(),
-            1 => vec![1.0],
-            _ => table
-                .dynamic
-                .iter()
-                .enumerate()
-                .map(|(position, _)| if position == 0 { 2.0 } else { 1.0 })
-                .collect(),
-        };
-        let total: f64 = weights.iter().sum();
+    if spare > 0 && !table.expand.is_empty() {
+        let per = spare / table.expand.len();
         let mut used = 0;
-        for (position, &index) in table.dynamic.iter().enumerate() {
-            let share = if position + 1 == weights.len() {
+        for (position, &index) in table.expand.iter().enumerate() {
+            let share = if position + 1 == table.expand.len() {
                 spare - used
             } else {
-                ((spare as f64 * weights[position] / total).floor() as usize).min(spare - used)
+                per
             };
             if let Some(width) = widths.get_mut(index) {
                 *width = width.saturating_add(share);
@@ -413,8 +458,9 @@ pub fn print_table(mut table: Table, opts: &Options) {
             .iter()
             .enumerate()
             .map(|(index, cell)| Cell {
-                text: fit_cell(&cell.text, widths.get(index).copied().unwrap_or(1)),
+                text: fit_cell(cell, widths.get(index).copied().unwrap_or(1)),
                 color: cell.color,
+                fallbacks: Vec::new(),
             })
             .collect();
         println!("{}", render_line(&parts));
@@ -448,11 +494,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usage_bar_marks_half_cells() {
-        assert_eq!(usage_bar(0.0, 10), "[..........]   0.0%");
-        assert_eq!(usage_bar(100.0, 10), "[##########] 100.0%");
-        assert_eq!(usage_bar(25.0, 8), "[##......]  25.0%");
-        assert_eq!(usage_bar(32.0, 8), "[###.....]  32.0%");
+    fn usage_bar_precision_and_minimum() {
+        assert_eq!(usage_bar(0.0, 10, 1), "[..........] 0.0%");
+        assert_eq!(usage_bar(100.0, 10, 1), "[##########] 100.0%");
+        assert_eq!(usage_bar(32.0, 8, 0), "[###.....] 32%");
+        assert_eq!(usage_bar(0.0, 3, 0), "[...] 0%");
+        assert_eq!(usage_bar(100.0, 3, 0), "[###] 100%");
+        assert_eq!(usage_bar(12.5, 0, 0), "13%");
+        assert_eq!(usage_bar(12.5, 0, 2), "12.50%");
     }
 
     #[test]
@@ -477,10 +526,19 @@ mod tests {
     }
 
     #[test]
-    fn cells_are_truncated_not_wrapped() {
-        assert_eq!(fit_cell("abcdef", 6), "abcdef");
-        assert_eq!(fit_cell("abcdef", 3), "ab…");
-        assert_eq!(fit_cell("abcdef", 1), "…");
+    fn cells_use_fallbacks_before_truncating() {
+        let cell = Cell {
+            text: String::from("463.7GiB"),
+            color: None,
+            fallbacks: vec![String::from("463.7GB"), String::from("469G")],
+        };
+        assert_eq!(fit_cell(&cell, 8), "463.7GiB");
+        assert_eq!(fit_cell(&cell, 7), "463.7GB");
+        assert_eq!(fit_cell(&cell, 4), "469G");
+        assert_eq!(fit_cell(&cell, 2), "4…");
+        let plain = Cell::plain("abcdef");
+        assert_eq!(fit_cell(&plain, 3), "ab…");
+        assert_eq!(fit_cell(&plain, 1), "…");
     }
 
     #[test]

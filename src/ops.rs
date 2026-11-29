@@ -806,8 +806,66 @@ fn print_status_table(body: &str, opts: &table::Options) {
     // the bar. This keeps the table inside COLUMNS while showing as much of
     // the fingerprint as fits (16..32) and a readable bar (10..20 cells).
     let width = table::terminal_width();
-    let id_chars = width.saturating_sub(76).clamp(16, 32);
-    let bar_width = width.saturating_sub(64 + id_chars).clamp(10, 20);
+    let id_chars = width.saturating_sub(76).clamp(8, 32);
+    let bar_width = width.saturating_sub(64 + id_chars).min(20);
+    // Decimals are a luxury: only spend columns on them on wide terminals.
+    let decimals = if width >= 140 {
+        2
+    } else if width >= 110 {
+        1
+    } else {
+        0
+    };
+    // Size style: `463.7GiB` -> `463.7GB` -> `469G`, in that order as the
+    // terminal narrows. The value always uses 1024-based steps.
+    let (size_style, size_decimals) = if width >= 110 {
+        (SizeStyle::Full, usize::from(width >= 140) + 1)
+    } else if width >= 80 {
+        (SizeStyle::Short, 1)
+    } else {
+        (SizeStyle::Terse, 0)
+    };
+    let size = |bytes: u64| human_bytes_style(bytes, size_decimals, size_style);
+    // Shortest prefix that still distinguishes a node from the others, so
+    // `nexus`/`march` become `n`/`m` until a `monarch` forces `ne`/`ma`/`mo`.
+    let peer_names: Vec<String> = value
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .map(|peers| {
+            peers
+                .iter()
+                .map(|peer| {
+                    peer.get("name")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| peer.get("node_id").and_then(|v| v.as_str()))
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let disambiguate = |name: &str| -> String {
+        let chars: Vec<char> = name.chars().collect();
+        let mut len = 1;
+        while len < chars.len()
+            && peer_names.iter().any(|other| {
+                other != name && other.chars().take(len).eq(chars.iter().copied().take(len))
+            })
+        {
+            len += 1;
+        }
+        chars.into_iter().take(len.min(8)).collect()
+    };
+    let size_cell = |bytes: u64, color: Option<table::Color>| {
+        Cell::adaptive(
+            size(bytes),
+            vec![
+                human_bytes_style(bytes, 1, SizeStyle::Short),
+                human_bytes_style(bytes, 0, SizeStyle::Terse),
+            ],
+            color,
+        )
+    };
 
     let peers = value
         .get("peers")
@@ -841,21 +899,49 @@ fn print_status_table(body: &str, opts: &table::Options) {
             used
         };
         let used_text = if stored == used {
-            human_bytes(used)
+            size(used)
         } else {
-            format!("{}({})", human_bytes(stored), human_bytes(used))
+            format!("{}({})", size(stored), size(used))
+        };
+        let type_short = match source {
+            "self" => "sf",
+            "seed" => "sd",
+            "mdns" => "md",
+            "direct" => "dr",
+            _ => {
+                if source.len() >= 2 {
+                    &source[..2]
+                } else {
+                    source
+                }
+            }
         };
         peer_rows.push(Row::new(
             vec![
-                Cell::plain(name.to_owned()),
-                Cell::plain(short_id.clone()),
-                Cell::plain(source.to_owned()),
-                Cell::plain(human_bytes(total)),
+                Cell::adaptive(
+                    name.to_owned(),
+                    vec![name.chars().take(8).collect(), disambiguate(name)],
+                    None,
+                ),
+                Cell::adaptive(
+                    short_id.clone(),
+                    vec![
+                        fingerprint.chars().take(8).collect(),
+                        fingerprint.chars().take(4).collect(),
+                    ],
+                    None,
+                ),
+                Cell::adaptive(source.to_owned(), vec![type_short.to_owned()], None),
+                size_cell(total, None),
                 Cell::plain(used_text),
-                Cell::colored(human_bytes(avail), table::Theme::avail_color(avail)),
-                Cell::colored(
-                    table::usage_bar(use_percent, bar_width),
-                    table::Theme::usage_color(use_percent),
+                size_cell(avail, Some(table::Theme::avail_color(avail))),
+                Cell::adaptive(
+                    table::usage_bar(use_percent, bar_width, decimals),
+                    vec![
+                        table::usage_bar(use_percent, 3, 0),
+                        table::percent_text(use_percent, 0),
+                    ],
+                    Some(table::Theme::usage_color(use_percent)),
                 ),
             ],
             vec![
@@ -882,7 +968,9 @@ fn print_status_table(body: &str, opts: &table::Options) {
                 .collect(),
             rows: peer_rows,
             right: vec![false, false, false, true, true, true, false],
-            dynamic: vec![0, 2],
+            min_widths: vec![4, 4, 2, 2, 2, 2, 2],
+            shrink_order: vec![1, 6, 0, 3, 4, 5],
+            expand: vec![0, 1],
         },
         opts,
     );
@@ -902,14 +990,18 @@ fn print_status_table(body: &str, opts: &table::Options) {
         let name = instance.get("name").and_then(|v| v.as_str()).unwrap_or("");
         storage_rows.push(Row::new(
             vec![
-                Cell::plain(name.to_owned()),
-                Cell::plain(human_bytes(used)),
-                Cell::plain(human_bytes(logical)),
-                Cell::plain(human_bytes(unique)),
-                Cell::plain(human_bytes(saved)),
-                Cell::colored(
-                    table::usage_bar(dedup_percent, bar_width),
-                    table::Color::Green,
+                Cell::adaptive(name.to_owned(), vec![name.chars().take(8).collect()], None),
+                size_cell(used, None),
+                size_cell(logical, None),
+                size_cell(unique, None),
+                size_cell(saved, None),
+                Cell::adaptive(
+                    table::usage_bar(dedup_percent, bar_width, decimals),
+                    vec![
+                        table::usage_bar(dedup_percent, 3, 0),
+                        table::percent_text(dedup_percent, 0),
+                    ],
+                    Some(table::Color::Green),
                 ),
             ],
             vec![
@@ -935,7 +1027,9 @@ fn print_status_table(body: &str, opts: &table::Options) {
                 .collect(),
             rows: storage_rows,
             right: vec![false, true, true, true, true, false],
-            dynamic: vec![0],
+            min_widths: vec![4, 2, 2, 2, 2, 2],
+            shrink_order: vec![5, 0, 1, 2, 3, 4],
+            expand: vec![0],
         },
         opts,
     );
@@ -1134,15 +1228,38 @@ fn parse_duration(raw: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("duration {raw:?} overflows"))
 }
 
+/// How much room a size column has. `GiB` is the correct 1024-based label;
+/// `GB` and finally `G` are increasingly terse fallbacks for narrow tables,
+/// but the value always uses 1024-based steps.
+#[derive(Clone, Copy)]
+enum SizeStyle {
+    Full,
+    Short,
+    Terse,
+}
+
+/// Human-readable byte count with correct 1024-based units (`GiB`, `MiB`).
 fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    human_bytes_style(bytes, 1, SizeStyle::Full)
+}
+
+/// Table variant: decimals and unit width follow the available columns.
+fn human_bytes_style(bytes: u64, decimals: usize, style: SizeStyle) -> String {
+    const FULL: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const SHORT: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const TERSE: [&str; 5] = ["B", "K", "M", "G", "T"];
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
+    while value >= 1024.0 && unit + 1 < FULL.len() {
         value /= 1024.0;
         unit += 1;
     }
-    format!("{value:.1}{}", UNITS[unit])
+    let units = match style {
+        SizeStyle::Full => FULL,
+        SizeStyle::Short => SHORT,
+        SizeStyle::Terse => TERSE,
+    };
+    format!("{value:.*}{}", decimals, units[unit])
 }
 
 /// Pluralization helper for the `entry`/`entries` summary lines.
