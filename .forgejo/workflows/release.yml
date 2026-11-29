@@ -886,6 +886,13 @@ jobs:
     runs-on: ubuntu-latest
     # Release publish needs `contents: write` - granted via Authorized Integrations.
     steps:
+      # The release body comes from CHANGELOG.md and scripts/release-body.sh,
+      # and release-notes/<version>.md is canonical when checked in. Neither
+      # is present in a bare runner workspace - checkout before downloading
+      # the artifacts into dist/.
+      - name: Checkout
+        uses: https://hangar.nixthedev.ru/actions/checkout@v4
+
       - name: Download every built binary + SHA256SUMS
         uses: https://hangar.nixthedev.ru/forgejo/download-artifact@v4
         with:
