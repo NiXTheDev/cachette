@@ -126,7 +126,13 @@ pub static SECTIONS: &[Section] = &[
                 key: "secret",
                 default: "\"CHANGE_ME_MIN_16_CHARS\"",
                 form: Form::Required,
-                comment: "HMAC key (minimum 16 characters)",
+                comment: "HMAC key (minimum 16 characters); exclusive with secret_file",
+            },
+            Field {
+                key: "secret_file",
+                default: "\"/etc/cachette/hmac.secret\"",
+                form: Form::Optional,
+                comment: "read HMAC key from a file instead of secret (xor)",
             },
             Field {
                 key: "tokens",
@@ -150,7 +156,13 @@ pub static SECTIONS: &[Section] = &[
                 key: "jwt_secret",
                 default: "\"CHANGE_ME_MIN_16_CHARS\"",
                 form: Form::Optional,
-                comment: "falls back to [auth] secret",
+                comment: "falls back to [auth] secret; exclusive with jwt_secret_file",
+            },
+            Field {
+                key: "jwt_secret_file",
+                default: "\"/etc/cachette/jwt.secret\"",
+                form: Form::Optional,
+                comment: "read Twirp JWT key from a file instead of jwt_secret (xor)",
             },
             Field {
                 key: "jwt_ttl_seconds",
@@ -185,7 +197,13 @@ pub static SECTIONS: &[Section] = &[
                 key: "hmac_secret",
                 default: "\"CHANGE_ME_MIN_16_CHARS\"",
                 form: Form::Required,
-                comment: "runner cache.secret; yields forge + signed repo tenant",
+                comment: "runner cache.secret; yields forge + signed repo tenant; exclusive with hmac_secret_file",
+            },
+            Field {
+                key: "hmac_secret_file",
+                default: "\"/etc/cachette/forge-hmac.secret\"",
+                form: Form::Optional,
+                comment: "read this forge's HMAC key from a file instead of hmac_secret (xor)",
             },
             Field {
                 key: "runtime_secret",

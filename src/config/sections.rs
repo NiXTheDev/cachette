@@ -214,6 +214,9 @@ pub struct AuthConfig {
     /// Required to serve (min 16 chars); unset is tolerated by
     /// `--print-config` only.
     pub secret: Option<String>,
+    /// Read the HMAC/JWT secret from this file instead of `secret`.
+    /// Mutually exclusive with `secret`.
+    pub secret_file: Option<PathBuf>,
     pub tokens: Vec<String>,
     /// 0 = disabled (GitHub parity, M14).
     pub hmac_max_age_seconds: u64,
@@ -229,6 +232,9 @@ pub struct AuthConfig {
     /// load time. Runtime still reads the legacy locations for now.
     pub signed_url_ttl_seconds: Option<u64>,
     pub jwt_secret: Option<String>,
+    /// Read the Twirp JWT secret from this file instead of `jwt_secret`.
+    /// Mutually exclusive with `jwt_secret`.
+    pub jwt_secret_file: Option<PathBuf>,
     pub jwt_ttl_seconds: Option<u64>,
     pub oidc_jwks_refresh_seconds: Option<u64>,
     pub oidc_jwks_max_keys: Option<u64>,
@@ -240,6 +246,7 @@ impl Default for AuthConfig {
         Self {
             mode: AuthMode::Merge,
             secret: None,
+            secret_file: None,
             tokens: Vec::new(),
             hmac_max_age_seconds: 600,
             oidc: None,
@@ -247,6 +254,7 @@ impl Default for AuthConfig {
             forge: BTreeMap::new(),
             signed_url_ttl_seconds: None,
             jwt_secret: None,
+            jwt_secret_file: None,
             jwt_ttl_seconds: None,
             oidc_jwks_refresh_seconds: None,
             oidc_jwks_max_keys: None,

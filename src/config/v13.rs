@@ -135,6 +135,9 @@ impl Default for QuotaRuleConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ForgeAuthConfig {
     pub hmac_secret: Option<String>,
+    /// Read this forge's HMAC secret from a file, mutually exclusive with
+    /// `hmac_secret`.
+    pub hmac_secret_file: Option<PathBuf>,
     pub runtime_secret: Option<PathBuf>,
     pub runtime_tenant_claim: Option<String>,
     pub oidc_issuer: Option<String>,

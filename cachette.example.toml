@@ -18,18 +18,21 @@ format = "text" # text | json
 
 [auth]
 mode = "merge" # hmac | bearer | merge
-secret = "CHANGE_ME_MIN_16_CHARS" # HMAC key (minimum 16 characters)
+secret = "CHANGE_ME_MIN_16_CHARS" # HMAC key (minimum 16 characters); exclusive with secret_file
+# secret_file = "/etc/cachette/hmac.secret" # read HMAC key from a file instead of secret (xor)
 # tokens = [] # static bearer tokens
 hmac_max_age_seconds = 600 # 0 disables the staleness check
 signed_url_ttl_seconds = 900 # v1/v2 capability URL lifetime
-# jwt_secret = "CHANGE_ME_MIN_16_CHARS" # falls back to [auth] secret
+# jwt_secret = "CHANGE_ME_MIN_16_CHARS" # falls back to [auth] secret; exclusive with jwt_secret_file
+# jwt_secret_file = "/etc/cachette/jwt.secret" # read Twirp JWT key from a file instead of jwt_secret (xor)
 jwt_ttl_seconds = 300 # Twirp v2 JWT lifetime
 # oidc_jwks_refresh_seconds = 1800 # JWKS prefetch interval
 # oidc_jwks_max_keys = 32 # cached-key cap
 # oidc_jwks_ca_pem = "/etc/ssl/certs/ca-certificates.crt" # default JWKS trust roots
 
 [auth.forge."<forge>"]
-hmac_secret = "CHANGE_ME_MIN_16_CHARS" # runner cache.secret; yields forge + signed repo tenant
+hmac_secret = "CHANGE_ME_MIN_16_CHARS" # runner cache.secret; yields forge + signed repo tenant; exclusive with hmac_secret_file
+# hmac_secret_file = "/etc/cachette/forge-hmac.secret" # read this forge's HMAC key from a file instead of hmac_secret (xor)
 # runtime_secret = "/etc/cachette/forge-token.secret" # file holding the forge's token signing secret
 # runtime_tenant_claim = "oidc_extra.repository" # where the runtime token carries the tenant
 # oidc_issuer = "https://idp.example.org/realms/ci" # exact iss claim for this forge
@@ -72,6 +75,8 @@ path = "/var/lib/cachette" # local root (also the mount point for mounted SMB/NF
 # container = "cachette" # Azure blob container
 # private_key_file = "/etc/cachette/id_sftp" # SSH key for type = "sftp" (agent/key auth only)
 # known_hosts_file = "/etc/cachette/sftp_known_hosts" # pin the SFTP host key; native client trusts any key without it
+# cdc = true # override the global [storage.cdc] enabled for this instance
+# avg_chunk_bytes = 131072 # per-instance CDC target chunk size
 
 [[quota]]
 scope = "namespace" # namespace | instance

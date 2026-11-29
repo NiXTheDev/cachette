@@ -34,15 +34,17 @@ Unknown keys, unknown `CACHETTE__*` variables, wrong types, and values outside t
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `mode` | `hmac` / `bearer` / `merge` | `merge` | Which credential planes are accepted. |
-| `secret` | string | unset | HMAC key and JWT fallback. **Required to serve**, minimum 16 characters; only `--print-config` tolerates an unset value. |
+| `secret` | string | unset | HMAC key and JWT fallback. **Required to serve**, minimum 16 characters; only `--print-config` tolerates an unset value. Mutually exclusive with `secret_file`. |
+| `secret_file` | path | unset | Read the HMAC key from this file instead of `secret`; relative paths resolve against the config file's directory. Trailing CR/LF is stripped. XOR with `secret`: setting both is a hard error. |
 | `tokens` | list of strings | `[]` | Static bearer tokens. |
 | `hmac_max_age_seconds` | integer | `600` | HMAC staleness window; `0` disables the check. |
 | `signed_url_ttl_seconds` | integer | `900` | TTL for v1 `archiveLocation` and v2 capability URLs. |
-| `jwt_secret` | string | `auth.secret` | HS256 secret for the Twirp JWT. |
+| `jwt_secret` | string | `auth.secret` | HS256 secret for the Twirp JWT. Mutually exclusive with `jwt_secret_file`. |
+| `jwt_secret_file` | path | unset | Read the Twirp JWT key from this file instead of `jwt_secret`; same XOR rule and path resolution as `secret_file`. |
 | `jwt_ttl_seconds` | integer | `300` | Self-minted Twirp JWT lifetime. |
 | `oidc_jwks_refresh_seconds` / `oidc_jwks_max_keys` / `oidc_jwks_ca_pem` | integer / integer / path | `1800` / `32` / platform roots | JWKS cache tuning. |
 
-`[auth.forge."<label>"]` groups a forge's planes in one block: `hmac_secret`, `runtime_secret`, `runtime_tenant_claim`, and `oidc_issuer` / `oidc_audiences` / `oidc_jwks_url` / `oidc_tenant_claim` / `oidc_require` / `oidc_leeway_seconds`. A forge block makes `auth.mode = "merge"` valid alongside tenant-yielding planes. See [hmac-tenancy.md](hmac-tenancy.md), [oidc.md](oidc.md) and [shared-cache.md](shared-cache.md#3-forge-runtime-tokens-plane-b). Legacy flat auth tables still boot with a deprecation warning.
+`[auth.forge."<label>"]` groups a forge's planes in one block: `hmac_secret` (or `hmac_secret_file`, mutually exclusive with it), `runtime_secret`, `runtime_tenant_claim`, and `oidc_issuer` / `oidc_audiences` / `oidc_jwks_url` / `oidc_tenant_claim` / `oidc_require` / `oidc_leeway_seconds`. Secret files keep credentials out of the config file; only one of each secret pair may be set. A forge block makes `auth.mode = "merge"` valid alongside tenant-yielding planes. See [hmac-tenancy.md](hmac-tenancy.md), [oidc.md](oidc.md) and [shared-cache.md](shared-cache.md#3-forge-runtime-tokens-plane-b). Legacy flat auth tables still boot with a deprecation warning.
 
 ### `[storage.fs]`, `[[storage.instances]]`, `[storage.routes]`, `[[quota]]`
 
@@ -112,7 +114,8 @@ export CACHETTE__LOG__LEVEL="info"
 
 ## Validation rules
 
-- `auth.secret` must be set and at least 16 characters to serve; `--print-config` bypasses the check.
+- `auth.secret` must be set (inline or via `secret_file`) and at least 16 characters to serve; `--print-config` bypasses the check.
+- Each secret pair (`secret`/`secret_file`, `jwt_secret`/`jwt_secret_file`, forge `hmac_secret`/`hmac_secret_file`) is exclusive: setting both is a hard error naming the key.
 - `server.listen` and `cluster.listen` must parse as `host:port` with bracketed IPv6 literals.
 - `server.tls_cert` and `server.tls_key` are set together or not at all.
 - `storage.fs.path` must not be empty; `cluster.cert_path` must not equal the storage root.

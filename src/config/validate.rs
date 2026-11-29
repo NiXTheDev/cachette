@@ -188,7 +188,11 @@ fn validate_v13(config: &Config) -> Result<(), ConfigError> {
                 forge: forge.clone(),
             });
         }
-        if block.hmac_secret.is_none() && block.runtime_secret.is_none() && !has_oidc_keys {
+        if block.hmac_secret.is_none()
+            && block.hmac_secret_file.is_none()
+            && block.runtime_secret.is_none()
+            && !has_oidc_keys
+        {
             return Err(ConfigError::ForgeEmpty {
                 forge: forge.clone(),
             });

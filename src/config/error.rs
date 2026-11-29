@@ -88,6 +88,16 @@ pub enum ConfigError {
     #[error("auth.secret must be at least 16 characters (got {len})")]
     ShortSecret { len: usize },
 
+    /// A secret was configured both inline and via its `_file` variant. The
+    /// two are mutually exclusive so the effective credential is never a
+    /// surprise.
+    #[error("set exactly one of {key} and {key}_file (both are configured)")]
+    SecretXor { key: String },
+
+    /// A `_file` secret path could not be read.
+    #[error("cannot read secret file {path}: {msg}")]
+    SecretFile { path: String, msg: String },
+
     /// `[auth.oidc] enabled without a required list, pin or CA bundle.
     #[error(
         "storage.namespaces key {key:?} must have the form \"<forge>|<tenant>\" with both halves non-empty"

@@ -191,8 +191,71 @@ pub fn load(cli_config: Option<PathBuf>) -> Result<Config, ConfigError> {
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let mut config = from_sources(raw.as_deref(), &env)?;
+    resolve_secret_files(&mut config, Some(&path))?;
     config.set_config_path(&path);
     Ok(config)
+}
+
+/// Fold the `*_file` secret variants into their inline counterparts. Kept
+/// out of `from_sources` so the pure loader stays filesystem-free; `load()`
+/// is the only path that can resolve a relative path against the config file.
+fn resolve_secret_files(
+    config: &mut Config,
+    config_file: Option<&Path>,
+) -> Result<(), ConfigError> {
+    let base = config_file
+        .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let read = |path: &Path| {
+        let full = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base.join(path)
+        };
+        std::fs::read_to_string(&full)
+            .map(|text| text.trim_end_matches(['\r', '\n']).to_owned())
+            .map_err(|err| ConfigError::SecretFile {
+                path: full.display().to_string(),
+                msg: err.to_string(),
+            })
+    };
+    match (config.auth.secret.take(), config.auth.secret_file.take()) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::SecretXor {
+                key: String::from("auth.secret"),
+            });
+        }
+        (Some(secret), None) => config.auth.secret = Some(secret),
+        (None, Some(path)) => config.auth.secret = Some(read(&path)?),
+        (None, None) => {}
+    }
+    match (
+        config.auth.jwt_secret.take(),
+        config.auth.jwt_secret_file.take(),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::SecretXor {
+                key: String::from("auth.jwt_secret"),
+            });
+        }
+        (Some(secret), None) => config.auth.jwt_secret = Some(secret),
+        (None, Some(path)) => config.auth.jwt_secret = Some(read(&path)?),
+        (None, None) => {}
+    }
+    for (forge, block) in &mut config.auth.forge {
+        match (block.hmac_secret.take(), block.hmac_secret_file.take()) {
+            (Some(_), Some(_)) => {
+                return Err(ConfigError::SecretXor {
+                    key: format!("auth.forge.{forge}.hmac_secret"),
+                });
+            }
+            (Some(secret), None) => block.hmac_secret = Some(secret),
+            (None, Some(path)) => block.hmac_secret = Some(read(&path)?),
+            (None, None) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Runtime quota rules: the legacy table plus the v1.3 `[[quota]]` rules.
@@ -545,6 +608,50 @@ mod tests {
         );
         config.cluster.cert_path = Some(PathBuf::from("/srv/ident"));
         assert_eq!(config.cert_path(), PathBuf::from("/srv/ident"));
+    }
+
+    #[test]
+    fn secret_files_resolve_and_are_exclusive_with_inline_secrets() {
+        let dir =
+            std::env::temp_dir().join(format!("cachette-secret-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("hmac"), "file-secret-0123456789\n").expect("hmac file");
+        std::fs::write(dir.join("jwt"), "jwt-secret-0123456789\r\n").expect("jwt file");
+
+        let text = "[auth]\nsecret_file = \"hmac\"\njwt_secret_file = \"jwt\"\n\
+                    [auth.forge.\"ci\"]\nhmac_secret_file = \"hmac\"\n";
+        let mut config = from_sources(Some(text), &[]).expect("parses");
+        resolve_secret_files(&mut config, Some(&dir.join("cachette.toml"))).expect("resolves");
+        assert_eq!(
+            config.auth.secret.as_deref(),
+            Some("file-secret-0123456789")
+        );
+        assert_eq!(
+            config.auth.jwt_secret.as_deref(),
+            Some("jwt-secret-0123456789")
+        );
+        assert_eq!(
+            config.auth.forge["ci"].hmac_secret.as_deref(),
+            Some("file-secret-0123456789")
+        );
+
+        let mut both = from_sources(
+            Some("[auth]\nsecret = \"inline\"\nsecret_file = \"hmac\"\n"),
+            &[],
+        )
+        .expect("parses");
+        assert!(matches!(
+            resolve_secret_files(&mut both, Some(&dir.join("cachette.toml"))),
+            Err(ConfigError::SecretXor { .. })
+        ));
+        let mut missing =
+            from_sources(Some("[auth]\nsecret_file = \"nope\"\n"), &[]).expect("parses");
+        assert!(matches!(
+            resolve_secret_files(&mut missing, Some(&dir.join("cachette.toml"))),
+            Err(ConfigError::SecretFile { .. })
+        ));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
