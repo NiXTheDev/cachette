@@ -307,6 +307,33 @@ pub trait StorageBackend: Send + Sync {
     /// Metadata for every finalized entry, sorted by key.
     fn list<'a>(&'a self) -> BoxFuture<'a, io::Result<Vec<EntryStat>>>;
 
+    /// Ordered exact-then-prefix lookup over finalized entries. The default
+    /// implementation filters the full [`Self::list`] in memory; backends with
+    /// an indexed metadata store override it so a `find` never loads the whole
+    /// index. Semantics are exactly [`lookup`].
+    fn lookup_entry<'a>(
+        &'a self,
+        keys: &'a [String],
+        version: &'a str,
+        key_case: KeyCase,
+    ) -> BoxFuture<'a, io::Result<Option<Entry>>> {
+        Box::pin(async move {
+            let finalized = self.list().await?;
+            let candidates: Vec<Entry> = finalized
+                .into_iter()
+                .map(|stat| Entry {
+                    key: stat.key,
+                    version: version.to_owned(),
+                    size: stat.size,
+                    created_at: stat.created_at,
+                    accessed_at: stat.accessed_at,
+                    complete: true,
+                })
+                .collect();
+            Ok(lookup(&candidates, keys, &Version::from(version), key_case).cloned())
+        })
+    }
+
     /// Make staged data for `key` visible (atomic-commit seam). Idempotent
     /// when the key is already visible and nothing new is staged;
     /// `Err(NotFound)` when there is neither staged nor visible data.

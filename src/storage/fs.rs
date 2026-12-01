@@ -58,7 +58,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::RwLock;
 
 use super::{
-    BoxFuture, ByteStream, Chunk, ChunkOutcome, ChunkRange, EntryStat, StorageBackend,
+    BoxFuture, ByteStream, Chunk, ChunkOutcome, ChunkRange, Entry, EntryStat, KeyCase,
+    StorageBackend,
     blob::{BlobStore, FsBlobStore},
     cdc::{self, CdcParams},
     complete,
@@ -455,6 +456,14 @@ impl FsStorage {
         // from backup): verification is unconditional on every boot, and a
         // gap refuses to open rather than serving from a lying schema.
         verify_schema(&conn)?;
+        // Created after migrations: pre-v1.2 indexes do not have the
+        // `namespace` column this lookup index needs yet.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS entries_lookup_idx \
+             ON entries(namespace, key, version, created_at)",
+            [],
+        )
+        .map_err(sql)?;
         let tenant_scoped = read_payload_layout(&conn)?;
         if tenant_scoped && !root.join("tenants").is_dir() {
             return Err(io::Error::other(
@@ -1798,6 +1807,70 @@ impl StorageBackend for FsStorage {
                     })
                     .map_err(sql)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(sql)
+            })
+            .await
+        })
+    }
+
+    fn lookup_entry<'a>(
+        &'a self,
+        keys: &'a [String],
+        version: &'a str,
+        key_case: KeyCase,
+    ) -> BoxFuture<'a, io::Result<Option<Entry>>> {
+        Box::pin(async move {
+            let _gate = self.gate.read().await;
+            let conn = Arc::clone(&self.conn);
+            let namespace = self.scoped_namespace(&self.namespace);
+            let normalized: Vec<String> = keys
+                .iter()
+                .map(|key| super::normalize_key(key, key_case))
+                .collect();
+            let version = version.to_owned();
+            blocking(move || {
+                let conn = lock(&conn)?;
+                let fetch = |statement: &str, match_key: &str| -> io::Result<Option<Entry>> {
+                    let mut stmt = conn.prepare(statement).map_err(sql)?;
+                    let rows = stmt
+                        .query_map(params![&namespace, match_key], |row| {
+                            Ok(Entry {
+                                key: row.get(0)?,
+                                // Preserve the old lookup_local behaviour: the
+                                // requested version is stamped onto every
+                                // candidate; stored versions never filter.
+                                version: version.clone(),
+                                size: sql_u64(row.get(1)?),
+                                created_at: sql_u64(row.get(2)?),
+                                accessed_at: sql_u64(row.get(3)?),
+                                complete: true,
+                            })
+                        })
+                        .map_err(sql)?;
+                    rows.into_iter().next().transpose().map_err(sql)
+                };
+                // Version is stamped onto the requested key below, mirroring
+                // the in-memory `lookup_local` oracle: stored versions never
+                // filter a v1 find. The index still serves the namespace+key
+                // range scan; only the final ORDER BY needs a tiny sort.
+                let exact = "SELECT key, size, created_at, accessed_at FROM entries \
+                             WHERE complete = 1 AND namespace = ?1 AND key = ?2 \
+                             ORDER BY created_at DESC, key DESC LIMIT 1";
+                let prefix = "SELECT key, size, created_at, accessed_at FROM entries \
+                              WHERE complete = 1 AND namespace = ?1 \
+                                AND key LIKE ?2 ESCAPE '\\' \
+                              ORDER BY created_at DESC, key DESC LIMIT 1";
+                if let Some(first) = normalized.first()
+                    && let Some(hit) = fetch(exact, first)?
+                {
+                    return Ok(Some(hit));
+                }
+                for key in &normalized {
+                    let pattern = format!("{}%", like_literal(key));
+                    if let Some(hit) = fetch(prefix, &pattern)? {
+                        return Ok(Some(hit));
+                    }
+                }
+                Ok(None)
             })
             .await
         })
@@ -3547,6 +3620,14 @@ fn sql(err: rusqlite::Error) -> io::Error {
 /// 0.41 dropped the lossy `u64: FromSql` impl; INTEGER is a signed i64.)
 fn sql_u64(int: i64) -> u64 {
     u64::try_from(int).unwrap_or(0)
+}
+
+/// Escape a literal prefix for `LIKE ... ESCAPE '\'`: `%` and `_` must match
+/// themselves, not act as wildcards.
+fn like_literal(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// Test suite for the FS backend. The module name keeps the plan's
@@ -7083,6 +7164,73 @@ mod storage_fs {
             !b.reservation_exists("shared", 0)
                 .await
                 .expect("b reservation")
+        );
+    }
+
+    #[tokio::test]
+    async fn indexed_lookup_matches_exact_then_prefix_semantics() {
+        let dir = TestDir::new();
+        let storage = FsStorage::open(dir.path()).expect("open");
+        {
+            let conn = storage.conn.lock().expect("lock");
+            let rows = [
+                ("linux-x64-v1", "v1", 100_i64, ""),
+                ("linux-x64-v2", "v1", 200, ""),
+                ("linux-arm64", "v1", 150, ""),
+                ("linux-x64-v1", "v2", 300, ""),
+                ("100%_done", "v1", 250, ""),
+                ("tenant-only", "v1", 400, "ci|repo"),
+            ];
+            for (key, version, created_at, namespace) in rows {
+                conn.execute(
+                    "INSERT INTO entries (id, key, version, size, created_at, accessed_at, complete, namespace) \
+                     VALUES (?1, ?2, ?3, 10, ?4, ?4, 1, ?5)",
+                    params![format!("{namespace}:{key}:{version}"), key, version, created_at, scoped_namespace("default", namespace)],
+                )
+                .expect("insert entry");
+            }
+        }
+        async fn find(storage: &FsStorage, keys: &[&str], version: &str) -> Option<String> {
+            let owned: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+            storage
+                .lookup_entry(&owned, version, KeyCase::Preserve)
+                .await
+                .expect("lookup")
+                .map(|e| e.key)
+        }
+
+        // Exact first key wins even though a later key has a newer prefix hit.
+        assert_eq!(
+            find(&storage, &["linux-x64-v1", "linux-x64"], "v1").await,
+            Some(String::from("linux-x64-v1"))
+        );
+        // The requested version is stamped on every candidate (compat with
+        // the old in-memory oracle): even a version no row stores still hits.
+        assert_eq!(
+            find(&storage, &["linux-arm"], "v9").await,
+            Some(String::from("linux-arm64"))
+        );
+        // Ordered first-hit prefix, newest within that key's set.
+        assert_eq!(
+            find(&storage, &["linux-arm", "linux-x64"], "v1").await,
+            Some(String::from("linux-arm64"))
+        );
+        // LIKE metacharacters in a key are literals.
+        assert_eq!(
+            find(&storage, &["100%_done"], "v1").await,
+            Some(String::from("100%_done"))
+        );
+        // Namespace views cannot see each other's rows.
+        assert_eq!(find(&storage, &["tenant-only"], "v1").await, None);
+        let tenant = storage.scoped("ci|repo");
+        let owned = vec![String::from("tenant-only")];
+        assert_eq!(
+            tenant
+                .lookup_entry(&owned, "v1", KeyCase::Preserve)
+                .await
+                .expect("lookup")
+                .map(|e| e.key),
+            Some(String::from("tenant-only"))
         );
     }
 

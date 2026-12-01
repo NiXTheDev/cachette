@@ -58,8 +58,7 @@ use crate::metrics::RelayFailure;
 use crate::state::AppState;
 use crate::storage::eviction::Capacity;
 use crate::storage::{
-    ByteStream, Chunk, ChunkRange, Entry, LocalRelay, RelayTransport, StorageBackend, Version,
-    lookup, normalize_key,
+    ByteStream, Chunk, ChunkRange, Entry, LocalRelay, RelayTransport, StorageBackend, normalize_key,
 };
 
 /// Signed-URL TTL for `archiveLocation` (seconds). Mirrors
@@ -174,30 +173,18 @@ pub async fn find(
     }
 }
 
-/// Exact-then-prefix lookup over THIS node's finalized entries, stamping the
-/// requested version onto the version-less `EntryStat` candidates so
-/// [`crate::storage::lookup`] can run its version-filtered pass. Shared by the
-/// v1 find route and the pin-gated peer find endpoint (plan task 32).
+/// Exact-then-prefix lookup over THIS node's finalized entries, with the same
+/// ordering as [`crate::storage::lookup`]. Shared by the v1 find route and the
+/// pin-gated peer find endpoint (plan task 32).
 pub(crate) async fn lookup_local(
     storage: &dyn StorageBackend,
     keys: &[String],
     version: &str,
     key_case: KeyCase,
 ) -> io::Result<Option<Entry>> {
-    let finalized = storage.list().await?;
-    let candidates: Vec<Entry> = finalized
-        .into_iter()
-        .map(|stat| Entry {
-            key: stat.key,
-            version: version.to_owned(),
-            size: stat.size,
-            created_at: stat.created_at,
-            accessed_at: stat.accessed_at,
-            complete: true,
-        })
-        .collect();
-    let marker = Version::from(version);
-    Ok(lookup(&candidates, keys, &marker, key_case).cloned())
+    // FsStorage runs the exact/prefix phases in indexed SQL; other backends
+    // use the trait's in-memory default.
+    storage.lookup_entry(keys, version, key_case).await
 }
 
 /// Mint the signed `archiveLocation` hit body against `base` (the host that
