@@ -27,8 +27,10 @@ pub struct CacheLimits {
     pub max_size: u64,
     /// `[storage.fs] min_free` floor (B3 reserve-time admission estimate).
     pub min_free: MinFree,
-    /// `[cache] reservation_ttl_seconds`: reservation expiry = now + this.
+    /// `[cache] reservation_ttl_seconds`: initial expiry and each slide.
     pub reservation_ttl_seconds: u64,
+    /// `[cache] reservation_max_lifetime_seconds`: absolute cap from reserve.
+    pub reservation_max_lifetime_seconds: u64,
     /// `[cache] key_case`: fold applied before reserve/find matching (M11).
     pub key_case: KeyCase,
     /// `[v1] signed_url_ttl_seconds` for capability/signed URLs.
@@ -49,6 +51,7 @@ impl CacheLimits {
             max_size: config.cache.max_size,
             min_free: config.storage.fs.min_free,
             reservation_ttl_seconds: config.cache.reservation_ttl_seconds,
+            reservation_max_lifetime_seconds: config.cache.reservation_max_lifetime_seconds,
             key_case: config.cache.key_case,
             signed_url_ttl_seconds: config.v1.signed_url_ttl_seconds,
             max_chunk_bytes: config.server.max_chunk_bytes,
@@ -62,6 +65,7 @@ impl Default for CacheLimits {
             max_size: 0,
             min_free: MinFree::Fraction(0.2),
             reservation_ttl_seconds: 3600,
+            reservation_max_lifetime_seconds: 24 * 3600,
             key_case: KeyCase::Preserve,
             signed_url_ttl_seconds: crate::config::V1Config::default().signed_url_ttl_seconds,
             max_chunk_bytes: crate::config::ServerConfig::default().max_chunk_bytes,

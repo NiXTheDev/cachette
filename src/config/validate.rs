@@ -30,6 +30,9 @@ pub(crate) fn validate(config: &Config) -> Result<(), ConfigError> {
     if config.cache.reservation_ttl_seconds == 0 {
         return Err(ConfigError::ZeroReservationTtl);
     }
+    if config.cache.reservation_max_lifetime_seconds == 0 {
+        return Err(ConfigError::ZeroReservationMaxLifetime);
+    }
     if config.server.max_chunk_bytes == 0 {
         return Err(ConfigError::ZeroMaxChunkBytes);
     }
@@ -605,6 +608,17 @@ mod tests {
         let err = validate(&config).expect_err("zero ttl");
         assert!(
             matches!(err, ConfigError::ZeroReservationTtl),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn zero_reservation_max_lifetime_is_rejected() {
+        let mut config = Config::default();
+        config.cache.reservation_max_lifetime_seconds = 0;
+        let err = validate(&config).expect_err("zero lifetime cap");
+        assert!(
+            matches!(err, ConfigError::ZeroReservationMaxLifetime),
             "unexpected error: {err:?}"
         );
     }

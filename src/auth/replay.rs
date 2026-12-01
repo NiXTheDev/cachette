@@ -51,10 +51,15 @@ mod tests {
     #[test]
     fn rejects_duplicates_and_expires_old_entries() {
         let guard = ReplayGuard::default();
-        let ttl = Duration::from_millis(30);
+        let ttl = Duration::from_secs(60);
         assert!(guard.accept(String::from("mac"), ttl));
         assert!(!guard.accept(String::from("mac"), ttl));
-        std::thread::sleep(Duration::from_millis(40));
+        // Backdate the recorded instant rather than sleeping: a short real
+        // timeout races the parallel test suite and made this test flaky.
+        let mut seen = guard.seen.lock().expect("lock");
+        let when = seen.get_mut("mac").expect("recorded mac");
+        *when = Instant::now() - ttl - Duration::from_secs(1);
+        drop(seen);
         assert!(guard.accept(String::from("mac"), ttl));
     }
 }

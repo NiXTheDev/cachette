@@ -70,10 +70,16 @@ pub static SECTIONS: &[Section] = &[
                 comment: "preserve | lower",
             },
             Field {
-                key: "reservation_ttl_seconds",
+                key: "reservation_ttl",
                 default: "3600",
                 form: Form::Required,
-                comment: "reservation lifetime",
+                comment: "reservation lease (slides on each chunk)",
+            },
+            Field {
+                key: "reservation_max_lifetime",
+                default: "86400",
+                form: Form::Required,
+                comment: "absolute reservation lease cap",
             },
             Field {
                 key: "max_chunk_bytes",
@@ -82,7 +88,7 @@ pub static SECTIONS: &[Section] = &[
                 comment: "largest single upload chunk",
             },
             Field {
-                key: "drain_grace_seconds",
+                key: "drain_grace",
                 default: "30",
                 form: Form::Required,
                 comment: "graceful-shutdown window",
@@ -141,19 +147,19 @@ pub static SECTIONS: &[Section] = &[
                 comment: "static bearer tokens",
             },
             Field {
-                key: "hmac_max_age_seconds",
+                key: "hmac_max_age",
                 default: "600",
                 form: Form::Required,
                 comment: "0 disables the staleness check",
             },
             Field {
-                key: "hmac_leeway_seconds",
+                key: "hmac_leeway",
                 default: "5",
                 form: Form::Required,
                 comment: "future clock-skew tolerance for HMAC timestamps",
             },
             Field {
-                key: "signed_url_ttl_seconds",
+                key: "signed_url_ttl",
                 default: "900",
                 form: Form::Required,
                 comment: "v1/v2 capability URL lifetime",
@@ -171,13 +177,13 @@ pub static SECTIONS: &[Section] = &[
                 comment: "read Twirp JWT key from a file instead of jwt_secret (xor)",
             },
             Field {
-                key: "jwt_ttl_seconds",
+                key: "jwt_ttl",
                 default: "300",
                 form: Form::Required,
                 comment: "Twirp v2 JWT lifetime",
             },
             Field {
-                key: "oidc_jwks_refresh_seconds",
+                key: "oidc_jwks_refresh",
                 default: "1800",
                 form: Form::Optional,
                 comment: "JWKS prefetch interval",
@@ -254,7 +260,7 @@ pub static SECTIONS: &[Section] = &[
                 comment: "claim pins",
             },
             Field {
-                key: "oidc_leeway_seconds",
+                key: "oidc_leeway",
                 default: "30",
                 form: Form::Optional,
                 comment: "clock skew",
@@ -522,13 +528,13 @@ pub static SECTIONS: &[Section] = &[
                 comment: "placement tie-break",
             },
             Field {
-                key: "heartbeat_interval_seconds",
+                key: "heartbeat_interval",
                 default: "5",
                 form: Form::Optional,
                 comment: "heartbeat cadence",
             },
             Field {
-                key: "peer_timeout_seconds",
+                key: "peer_timeout",
                 default: "15",
                 form: Form::Optional,
                 comment: "peer staleness window",

@@ -25,13 +25,13 @@ listen = "0.0.0.0:8080"
 max_size = "32GiB"                      # bytesize accepted (1024-based)
 eviction = "lru"
 key_case = "preserve"
-reservation_ttl_seconds = 3600
+reservation_ttl = 3600
 level = "info"
 format = "text"
 
 [auth]
 mode = "bearer"
-# signed_url_ttl_seconds, jwt_secret, jwt_ttl_seconds, and the per-forge
+# signed_url_ttl, jwt_secret, jwt_ttl, and the per-forge
 # [auth.forge.<label>] blocks live here too
 
 [storage.fs]

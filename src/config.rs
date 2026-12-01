@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::config::env::apply as apply_env;
 pub(crate) use crate::config::validate::split_host_port;
 
+mod duration;
 mod env;
 mod error;
 pub mod example;
@@ -288,6 +289,7 @@ pub(crate) fn from_sources(
         .as_object_mut()
         .ok_or_else(|| ConfigError::Toml(String::from("top level must be a table")))?;
     v13::normalize(object);
+    duration::normalize(object)?;
     let config = Config {
         server: take(object, "server")?,
         storage: take(object, "storage")?,
@@ -676,6 +678,46 @@ mod tests {
         config.require_auth_secret().expect("fixture secret serves");
         let rendered = render_masked(&config).expect("example renders masked");
         assert!(!rendered.contains("CHANGE_ME_MIN_16_CHARS"));
+    }
+
+    #[test]
+    fn duration_strings_and_legacy_key_spellings_are_accepted() {
+        let text = r#"
+[server]
+listen = "127.0.0.1:8080"
+drain_grace = "45s"
+
+[cache]
+reservation_ttl = "2h"
+reservation_max_lifetime = "1d"
+
+[auth]
+secret = "CHANGE_ME_MIN_16_CHARS"
+hmac_max_age = "10m"
+hmac_leeway = 5
+"#;
+        let config = from_sources(Some(text), &[]).expect("duration strings parse");
+        assert_eq!(config.server.drain_grace_seconds, 45);
+        assert_eq!(config.cache.reservation_ttl_seconds, 2 * 3600);
+        assert_eq!(config.cache.reservation_max_lifetime_seconds, 86400);
+        assert_eq!(config.auth.hmac_max_age_seconds, 600);
+        assert_eq!(config.auth.hmac_leeway_seconds, 5);
+
+        // The old `*_seconds` spellings remain accepted aliases.
+        let legacy = r#"
+[cache]
+reservation_ttl_seconds = "3m"
+reservation_max_lifetime_seconds = "1w"
+"#;
+        let config = from_sources(Some(legacy), &[]).expect("legacy keys parse");
+        assert_eq!(config.cache.reservation_ttl_seconds, 180);
+        assert_eq!(config.cache.reservation_max_lifetime_seconds, 604800);
+
+        let bad = "[cache]\nreservation_ttl = \"7q\"\n";
+        assert!(
+            from_sources(Some(bad), &[]).is_err(),
+            "junk unit is rejected"
+        );
     }
 
     #[test]

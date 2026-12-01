@@ -5,7 +5,7 @@ By default cachette is a standalone node. With `[cluster] enabled = true` severa
 ## What clustering does
 
 - **Discovery.** Nodes learn about each other from `seeds` (direct addresses) and, when `mdns = true`, from `_cachette._tcp.local.` on the local link.
-- **Health.** Every `heartbeat_interval_seconds` each node posts its live capacity to its peers; a peer that stops heartbeating for `peer_timeout_seconds` is treated as unhealthy and left out of placement.
+- **Health.** Every `heartbeat_interval` each node posts its live capacity to its peers; a peer that stops heartbeating for `peer_timeout` is treated as unhealthy and left out of placement.
 - **Placement.** A cache write is placed on the least-loaded healthy node, using the capacity model below.
 - **Relay.** The entry node forwards a v1 reservation, its `PATCH` chunks, and the commit to the winning owner over mTLS. Blob bytes go straight to the owner.
 

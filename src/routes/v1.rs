@@ -326,11 +326,25 @@ pub async fn reserve(
             }
         }
     }
+    // A re-reserve after a transient client failure resumes the same upload:
+    // reuse the open reservation's cache id so its staged chunks survive.
+    let now_unix = u64::try_from(auth::now_secs()).unwrap_or(0);
+    let existing = match storage
+        .open_reservation(&key, &request.version, now_unix)
+        .await
+    {
+        Ok(existing) => existing,
+        Err(err) => {
+            tracing::warn!(error = %err, "v1 reserve: open-reservation lookup failed");
+            None
+        }
+    };
+    if let Some(existing) = existing.and_then(|id| id.parse::<u64>().ok()) {
+        return Json(json!({"cacheId": existing, "cacheSize": cache_size})).into_response();
+    }
     let cache_id = generate_cache_id(&key, &request.version);
     let cache_id_key = cache_id.to_string();
-    let expires_at = u64::try_from(auth::now_secs())
-        .unwrap_or(0)
-        .saturating_add(limits.reservation_ttl_seconds);
+    let expires_at = now_unix.saturating_add(limits.reservation_ttl_seconds);
     if let Err(err) = storage
         .reserve(&cache_id_key, &key, &request.version, expires_at)
         .await
@@ -340,6 +354,25 @@ pub async fn reserve(
     }
     state.metrics.add_reservations(1);
     Json(json!({"cacheId": cache_id, "cacheSize": cache_size})).into_response()
+}
+
+/// Slide an open reservation's lease after a chunk is accepted. The new
+/// expiry is `now + ttl`, capped at `reservation_max_lifetime_seconds` from
+/// the reservation's creation; a failed refresh never fails the upload.
+async fn slide_lease(state: &AppState, storage: &dyn StorageBackend, cache_id: &str) {
+    let limits = state.cache_limits();
+    let now = u64::try_from(auth::now_secs()).unwrap_or(0);
+    let expires_at = now.saturating_add(limits.reservation_ttl_seconds);
+    if let Err(err) = storage
+        .refresh_reservation(
+            cache_id,
+            expires_at,
+            limits.reservation_max_lifetime_seconds,
+        )
+        .await
+    {
+        tracing::debug!(error = %err, "v1 patch: lease refresh skipped");
+    }
 }
 
 /// `PATCH /_apis/artifactcache/caches/{cacheId}` — accept an upload chunk.
@@ -402,7 +435,10 @@ pub async fn patch_chunk(
                     .stream_to_owner(storage.as_ref(), &cache_id, chunk)
                     .await
                 {
-                    Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                    Ok(()) => {
+                        slide_lease(&state, storage.as_ref(), &cache_id).await;
+                        StatusCode::NO_CONTENT.into_response()
+                    }
                     Err(err) => chunk_error(err),
                 };
             }
@@ -430,7 +466,10 @@ pub async fn patch_chunk(
         .stream_to_owner(storage.as_ref(), &cache_id, chunk)
         .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            slide_lease(&state, storage.as_ref(), &cache_id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => chunk_error(err),
     }
 }

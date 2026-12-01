@@ -472,6 +472,39 @@ async fn reserve_of_incomplete_key_returns_200_not_409() {
 }
 
 #[tokio::test]
+async fn re_reserve_resumes_the_same_cache_id_and_keeps_staged_chunks() {
+    let (state, dir) = fs_state().await;
+    let app = routes::router(state);
+    let first = reserve(&app, "resume-key", "2").await;
+    let chunk = patch(&app, &first, 0, 3, 4, 0xAA).await;
+    assert_eq!(chunk.status, StatusCode::NO_CONTENT);
+    let before = chunk_sizes(dir.path(), &first);
+    assert_eq!(before, vec![(0, 4)]);
+
+    let again = reserve(&app, "resume-key", "2").await;
+    assert_eq!(again, first, "a re-reserve resumes the open reservation");
+    assert_eq!(
+        chunk_sizes(dir.path(), &again),
+        before,
+        "staged chunks survived"
+    );
+
+    let committed = commit(&app, &again, 4).await;
+    assert_eq!(committed.status, StatusCode::NO_CONTENT);
+    // A completed reservation is a duplicate, never resumable.
+    let third = call(
+        &app,
+        "POST",
+        "/_apis/artifactcache/caches",
+        Some(TOKEN),
+        &[("content-type", "application/json")],
+        json_body(serde_json::json!({"key": "resume-key", "version": "2"})),
+    )
+    .await;
+    assert_eq!(third.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn reserved_entry_is_invisible_to_find_until_commit() {
     let app = routes::router(fixture_state().await);
     let reserve = call(

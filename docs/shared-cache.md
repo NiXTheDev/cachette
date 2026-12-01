@@ -73,7 +73,7 @@ tenant_claim = "oidc_extra.repository"
 scopes = ["repo:NiXTheDev/*"]
 # optional per-tenant claim pins (same semantics as [auth.oidc."<issuer>"].require)
 require = { "event_name" = "push" }
-leeway_seconds = 30
+leeway = 30
 ```
 
 A block is inert unless `enabled`. An enabled block is read at boot: the secret is a **file path**, trimmed, and an unreadable or empty file is boot-fatal (a misconfigured trust root must never serve). Runtime tokens are tried before Plane A, so an HS256 token never reaches the RS256 verifier and never logs an algorithm rejection. Like Plane A, an enabled runtime block is tenant-yielding, so the multi-tenant boot guard applies (§9): `auth.mode` must be `bearer`. Cluster mode is allowed: the peer wire carries the namespace (§8).

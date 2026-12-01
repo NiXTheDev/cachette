@@ -133,11 +133,25 @@ pub(crate) async fn reserve(
         Some(left) => cache_size.min(left),
         None => cache_size,
     };
+    // A forwarded re-reserve resumes the owner's staged chunks instead of
+    // staging a fresh empty part under a new cache id.
+    let now_unix = u64::try_from(crate::auth::now_secs()).unwrap_or(0);
+    let existing = match storage
+        .open_reservation(&key, &body.version, now_unix)
+        .await
+    {
+        Ok(existing) => existing,
+        Err(err) => {
+            tracing::warn!(error = %err, "peer reserve: open-reservation lookup failed");
+            None
+        }
+    };
+    if let Some(existing) = existing.and_then(|id| id.parse::<u64>().ok()) {
+        return Json(json!({"cacheId": existing, "cacheSize": cache_size})).into_response();
+    }
     let cache_id = super::v1::generate_cache_id(&key, &body.version);
     let cache_id_key = cache_id.to_string();
-    let expires_at = u64::try_from(crate::auth::now_secs())
-        .unwrap_or(0)
-        .saturating_add(limits.reservation_ttl_seconds);
+    let expires_at = now_unix.saturating_add(limits.reservation_ttl_seconds);
     if let Err(err) = storage
         .reserve(&cache_id_key, &key, &body.version, expires_at)
         .await
@@ -195,7 +209,24 @@ pub(crate) async fn upload(
         body: Box::pin(Cursor::new(bytes)),
     };
     match storage.write_chunk(&cache_id, chunk).await {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            // Each accepted chunk slides the owner-side lease, capped by the
+            // reservation's absolute lifetime.
+            let limits = state.cache_limits();
+            let now = u64::try_from(crate::auth::now_secs()).unwrap_or(0);
+            let expires_at = now.saturating_add(limits.reservation_ttl_seconds);
+            if let Err(err) = storage
+                .refresh_reservation(
+                    &cache_id,
+                    expires_at,
+                    limits.reservation_max_lifetime_seconds,
+                )
+                .await
+            {
+                tracing::debug!(error = %err, "peer upload: lease refresh skipped");
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => super::v1::chunk_error(err),
     }
 }

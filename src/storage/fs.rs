@@ -2150,6 +2150,77 @@ impl StorageBackend for FsStorage {
         })
     }
 
+    fn open_reservation<'a>(
+        &'a self,
+        key: &'a str,
+        version: &'a str,
+        now_unix: u64,
+    ) -> BoxFuture<'a, io::Result<Option<String>>> {
+        Box::pin(async move {
+            let _gate = self.gate.read().await;
+            let conn = Arc::clone(&self.conn);
+            let key = key.to_owned();
+            let version = version.to_owned();
+            let namespace = self.scoped_namespace(&self.namespace);
+            let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
+            blocking(move || {
+                let conn = lock(&conn)?;
+                // `artifact_key` is the client's cache key; `key` on an open
+                // row is the cache id the client must reuse to resume. The
+                // version is part of a reservation's identity: superseding an
+                // older version must open a fresh reservation.
+                conn.query_row(
+                    "SELECT key FROM entries \
+                     WHERE artifact_key = ?1 AND version = ?2 AND complete = 0 \
+                       AND namespace = ?3 \
+                       AND (reservation_expires_at IS NULL OR reservation_expires_at > ?4) \
+                     ORDER BY created_at DESC, key DESC LIMIT 1",
+                    params![key, version, namespace, now],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql)
+            })
+            .await
+        })
+    }
+
+    fn refresh_reservation<'a>(
+        &'a self,
+        cache_id: &'a str,
+        expires_at: u64,
+        cap_seconds: u64,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let _gate = self.gate.read().await;
+            let conn = Arc::clone(&self.conn);
+            let id = self.entry_id_for(cache_id);
+            let namespace = self.scoped_namespace(&self.namespace);
+            let expires = i64::try_from(expires_at)
+                .map_err(|_| io::Error::other("expiry exceeds SQLite integer range"))?;
+            let cap = i64::try_from(cap_seconds)
+                .map_err(|_| io::Error::other("lifetime cap exceeds SQLite integer range"))?;
+            let now = unix_now();
+            let missing = not_found(cache_id);
+            blocking(move || {
+                let conn = lock(&conn)?;
+                let updated = conn
+                    .execute(
+                        "UPDATE entries SET reservation_expires_at = MIN(?2, created_at + ?3) \
+                         WHERE id = ?1 AND complete = 0 AND namespace = ?4 \
+                           AND (reservation_expires_at IS NULL OR reservation_expires_at > ?5)",
+                        params![id, expires, cap, namespace, now],
+                    )
+                    .map_err(sql)?;
+                if updated == 0 {
+                    return Err(missing);
+                }
+                Ok(())
+            })
+            .await
+        })
+    }
+
     fn write_chunk<'a>(
         &'a self,
         key: &'a str,
@@ -4651,6 +4722,97 @@ mod storage_fs {
             .await
             .expect("finalize live reservation");
         assert!(storage.stat("live").await.expect("stat").is_some());
+    }
+
+    #[tokio::test]
+    async fn reservation_lease_slides_but_never_past_its_absolute_cap() {
+        let dir = TestDir::new();
+        let storage = FsStorage::open(dir.path()).expect("open");
+        let now = u64::try_from(unix_now()).expect("positive clock");
+        storage
+            .reserve("resume-id", "artifact", "", now + 100)
+            .await
+            .expect("reserve");
+
+        let open = storage
+            .open_reservation("artifact", "", now)
+            .await
+            .expect("lookup");
+        assert_eq!(open.as_deref(), Some("resume-id"));
+        assert_eq!(
+            storage
+                .open_reservation("other", "", now)
+                .await
+                .expect("lookup"),
+            None
+        );
+        assert_eq!(
+            storage
+                .open_reservation("artifact", "", now + 101)
+                .await
+                .expect("lookup"),
+            None,
+            "an expired reservation is not resumable"
+        );
+
+        let expiry = |storage: &FsStorage| -> i64 {
+            let conn = storage.conn.lock().expect("lock");
+            conn.query_row(
+                "SELECT reservation_expires_at FROM entries WHERE id = ?1",
+                params![storage.entry_id_for("resume-id")],
+                |row| row.get(0),
+            )
+            .expect("expiry row")
+        };
+
+        // A normal slide extends the lease.
+        storage
+            .refresh_reservation("resume-id", now + 200, 3600)
+            .await
+            .expect("slide");
+        assert_eq!(expiry(&storage), i64::try_from(now + 200).expect("i64"));
+
+        // A large slide is clamped to created_at + cap_seconds.
+        storage
+            .refresh_reservation("resume-id", now + 7200, 50)
+            .await
+            .expect("capped slide");
+        let capped = expiry(&storage);
+        let created: i64 = {
+            let conn = storage.conn.lock().expect("lock");
+            conn.query_row(
+                "SELECT created_at FROM entries WHERE id = ?1",
+                params![storage.entry_id_for("resume-id")],
+                |row| row.get(0),
+            )
+            .expect("created row")
+        };
+        assert_eq!(capped, created + 50, "absolute cap wins over the slide");
+
+        assert_eq!(
+            storage
+                .refresh_reservation("unknown", now + 300, 3600)
+                .await
+                .expect_err("unknown reservation")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        storage.finalize("resume-id").await.expect("publish");
+        assert!(
+            storage
+                .open_reservation("artifact", "", now)
+                .await
+                .expect("lookup")
+                .is_none()
+        );
+        assert_eq!(
+            storage
+                .refresh_reservation("resume-id", now + 300, 3600)
+                .await
+                .expect_err("published reservation")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[tokio::test]

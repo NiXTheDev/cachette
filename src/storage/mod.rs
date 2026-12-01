@@ -385,6 +385,38 @@ pub trait StorageBackend: Send + Sync {
         now_unix: u64,
     ) -> BoxFuture<'a, io::Result<bool>>;
 
+    /// Cache id of an OPEN, unexpired reservation for artifact `key` and
+    /// protocol `version`, newest first. A re-reserve returns this id so the
+    /// client resumes the same upload with its staged chunks instead of
+    /// overwriting them. Backends without a reservation index report `None`.
+    fn open_reservation<'a>(
+        &'a self,
+        key: &'a str,
+        version: &'a str,
+        now_unix: u64,
+    ) -> BoxFuture<'a, io::Result<Option<String>>> {
+        Box::pin(async move {
+            let _ = (key, version, now_unix);
+            Ok(None)
+        })
+    }
+
+    /// Slide an open reservation's lease to `expires_at`, never past
+    /// `created_at + cap_seconds`. `Err(NotFound)` when the reservation is
+    /// unknown, complete, or already expired. Backends without leases accept
+    /// the refresh as a no-op.
+    fn refresh_reservation<'a>(
+        &'a self,
+        cache_id: &'a str,
+        expires_at: u64,
+        cap_seconds: u64,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let _ = (cache_id, expires_at, cap_seconds);
+            Ok(())
+        })
+    }
+
     /// Stage one chunk of a chunked upload under the reservation `key`
     /// (plan task 20), addressing part files as `parts/{key}/{start}.part`.
     ///
@@ -529,6 +561,8 @@ impl MemoryState {
 #[derive(Debug)]
 struct Reservation {
     key: String,
+    version: String,
+    created_at: u64,
     expires_at: u64,
 }
 
@@ -752,7 +786,7 @@ impl StorageBackend for MemoryStorage {
         &'a self,
         cache_id: &'a str,
         key: &'a str,
-        _version: &'a str,
+        version: &'a str,
         expires_at: u64,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
@@ -762,6 +796,8 @@ impl StorageBackend for MemoryStorage {
                 cache_id.to_owned(),
                 Reservation {
                     key: key.to_owned(),
+                    version: version.to_owned(),
+                    created_at: unix_now(),
                     expires_at,
                 },
             );
@@ -783,6 +819,48 @@ impl StorageBackend for MemoryStorage {
                 .reservations
                 .values()
                 .any(|reservation| reservation.key == key && reservation.expires_at > now_unix))
+        })
+    }
+
+    fn open_reservation<'a>(
+        &'a self,
+        key: &'a str,
+        version: &'a str,
+        now_unix: u64,
+    ) -> BoxFuture<'a, io::Result<Option<String>>> {
+        Box::pin(async move {
+            let state = self.inner.read().await;
+            Ok(state
+                .ns(&self.namespace)
+                .reservations
+                .iter()
+                .filter(|(_, reservation)| {
+                    reservation.key == key
+                        && reservation.version == version
+                        && reservation.expires_at > now_unix
+                })
+                .max_by_key(|(_, reservation)| reservation.created_at)
+                .map(|(cache_id, _)| cache_id.clone()))
+        })
+    }
+
+    fn refresh_reservation<'a>(
+        &'a self,
+        cache_id: &'a str,
+        expires_at: u64,
+        cap_seconds: u64,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let mut state = self.inner.write().await;
+            let ns = state.ns_mut(&self.namespace);
+            match ns.reservations.get_mut(cache_id) {
+                Some(reservation) if reservation.expires_at > unix_now() => {
+                    let cap = reservation.created_at.saturating_add(cap_seconds);
+                    reservation.expires_at = expires_at.min(cap);
+                    Ok(())
+                }
+                _ => Err(not_found(cache_id)),
+            }
         })
     }
 

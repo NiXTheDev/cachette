@@ -37,6 +37,11 @@ pub enum ConfigError {
     #[error("invalid storage.fs.min_free value {value:?}: {msg}")]
     MinFree { value: String, msg: String },
 
+    /// A duration value that is neither a bare integer nor a `s/m/h/d/w/y`
+    /// string.
+    #[error("invalid duration for {key}: {msg}")]
+    Duration { key: String, msg: String },
+
     /// `server.listen` is not `host:port`.
     #[error("invalid server.listen value {value:?}: {msg}")]
     Listen { value: String, msg: String },
@@ -55,6 +60,10 @@ pub enum ConfigError {
     /// `[cache] reservation_ttl_seconds` is zero.
     #[error("cache.reservation_ttl_seconds must be greater than 0")]
     ZeroReservationTtl,
+
+    /// `[cache] reservation_max_lifetime_seconds` is zero.
+    #[error("cache.reservation_max_lifetime_seconds must be greater than 0")]
+    ZeroReservationMaxLifetime,
 
     /// `[server] max_chunk_bytes` is zero.
     #[error("server.max_chunk_bytes must be greater than 0")]

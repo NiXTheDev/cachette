@@ -140,6 +140,7 @@ fn state_with(
         max_size,
         min_free,
         reservation_ttl_seconds: 3600,
+        reservation_max_lifetime_seconds: 24 * 3600,
         key_case: KeyCase::Lower,
         signed_url_ttl_seconds: 900,
         max_chunk_bytes: 64 * 1024 * 1024,

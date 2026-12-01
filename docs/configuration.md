@@ -23,11 +23,17 @@ Unknown keys, unknown `CACHETTE__*` variables, wrong types, and values outside t
 | `max_size` | bytesize / integer | `0` | Capacity ceiling for admission; `0` uses the filesystem total. A named instance may override it. |
 | `eviction` | `lru` / `oldest` / `none` | `lru` | `none` refuses new reservations below the free-space floor instead of reclaiming. |
 | `key_case` | `lower` / `preserve` | `preserve` | Key normalization before exact and prefix matching. |
-| `reservation_ttl_seconds` | integer | `3600` | Reservation lifetime; must be greater than `0`. |
+| `reservation_ttl` | duration | `3600` | Reservation lease, extended on every accepted chunk; must be greater than `0`. |
+| `reservation_max_lifetime` | duration | `86400` | Absolute cap from first reserve, however many chunks arrive; must be greater than `0`. |
 | `max_chunk_bytes` | integer | `67108864` | Largest v1 upload chunk. Must be at least as large as the client's chunk size. |
-| `drain_grace_seconds` | integer | `30` | Graceful-shutdown window: advertise `draining`, refuse new uploads, finish in-flight work. |
+| `drain_grace` | duration | `30` | Graceful-shutdown window: advertise `draining`, refuse new uploads, finish in-flight work. |
 | `tls_cert` / `tls_key` | path | unset | Main-listener TLS pair; both set together or neither. The peer listener always uses the node identity. |
 | `level` / `format` | enum | `info` / `text` | Log level and format; also available under `[log]` for compatibility. |
+
+Every duration key accepts a bare integer (seconds) or a string with a unit
+suffix: `s`, `m`, `h`, `d`, `w`, `y` — for example `10m`, `3d`, `1w`. The old
+`*_seconds` key names and `CACHETTE__*__*_SECONDS` variables are still
+accepted as aliases.
 
 ### `[auth]`
 
@@ -37,16 +43,16 @@ Unknown keys, unknown `CACHETTE__*` variables, wrong types, and values outside t
 | `secret` | string | unset | HMAC key and JWT fallback. **Required to serve**, minimum 16 characters; only `--print-config` tolerates an unset value. Mutually exclusive with `secret_file`. |
 | `secret_file` | path | unset | Read the HMAC key from this file instead of `secret`; relative paths resolve against the config file's directory. Trailing CR/LF is stripped. XOR with `secret`: setting both is a hard error. |
 | `tokens` | list of strings | `[]` | Static bearer tokens. |
-| `hmac_max_age_seconds` | integer | `600` | HMAC staleness window; `0` disables the check. |
-| `hmac_leeway_seconds` | integer | `5` | Future clock-skew tolerance for HMAC timestamps. |
+| `hmac_max_age` | duration | `600` | HMAC staleness window; `0` disables the check. |
+| `hmac_leeway` | duration | `5` | Future clock-skew tolerance for HMAC timestamps. |
 | `secret_file` / `jwt_secret_file` | path | unset | Read the HMAC/Twirp key from a file; exclusive with the inline key. |
-| `signed_url_ttl_seconds` | integer | `900` | TTL for v1 `archiveLocation` and v2 capability URLs. |
+| `signed_url_ttl` | duration | `900` | TTL for v1 `archiveLocation` and v2 capability URLs. |
 | `jwt_secret` | string | `auth.secret` | HS256 secret for the Twirp JWT. Mutually exclusive with `jwt_secret_file`. |
 | `jwt_secret_file` | path | unset | Read the Twirp JWT key from this file instead of `jwt_secret`; same XOR rule and path resolution as `secret_file`. |
-| `jwt_ttl_seconds` | integer | `300` | Self-minted Twirp JWT lifetime. |
-| `oidc_jwks_refresh_seconds` / `oidc_jwks_max_keys` / `oidc_jwks_ca_pem` | integer / integer / path | `1800` / `32` / platform roots | JWKS cache tuning. |
+| `jwt_ttl` | duration | `300` | Self-minted Twirp JWT lifetime. |
+| `oidc_jwks_refresh` / `oidc_jwks_max_keys` / `oidc_jwks_ca_pem` | duration / integer / path | `1800` / `32` / platform roots | JWKS cache tuning. |
 
-`[auth.forge."<label>"]` groups a forge's planes in one block: `hmac_secret` (or `hmac_secret_file`, mutually exclusive with it), `runtime_secret`, `runtime_tenant_claim`, and `oidc_issuer` / `oidc_audiences` / `oidc_jwks_url` / `oidc_tenant_claim` / `oidc_require` / `oidc_leeway_seconds`. Secret files keep credentials out of the config file; only one of each secret pair may be set. A forge block makes `auth.mode = "merge"` valid alongside tenant-yielding planes. See [hmac-tenancy.md](hmac-tenancy.md), [oidc.md](oidc.md) and [shared-cache.md](shared-cache.md#3-forge-runtime-tokens-plane-b). Legacy flat auth tables still boot with a deprecation warning.
+`[auth.forge."<label>"]` groups a forge's planes in one block: `hmac_secret` (or `hmac_secret_file`, mutually exclusive with it), `runtime_secret`, `runtime_tenant_claim`, and `oidc_issuer` / `oidc_audiences` / `oidc_jwks_url` / `oidc_tenant_claim` / `oidc_require` / `oidc_leeway`. Secret files keep credentials out of the config file; only one of each secret pair may be set. A forge block makes `auth.mode = "merge"` valid alongside tenant-yielding planes. See [hmac-tenancy.md](hmac-tenancy.md), [oidc.md](oidc.md) and [shared-cache.md](shared-cache.md#3-forge-runtime-tokens-plane-b). Legacy flat auth tables still boot with a deprecation warning.
 
 ### `[storage.fs]`, `[[storage.instances]]`, `[storage.routes]`, `[[quota]]`
 
@@ -74,7 +80,7 @@ One server owns one SQLite control database; instances are isolated by derived i
 | `seed_fingerprints` | map name -> hex | `{}` | Pinned peer fingerprints; other peers are TOFU-admitted when clustering is on. |
 | `tiebreak` | `random` / `roundrobin` / `progressive` | `random` | Placement tie-break between equally loaded peers. |
 | `cert_path` | path | `<storage.fs.path>/identity` | Identity directory; must not equal the storage root. |
-| `heartbeat_interval_seconds` / `peer_timeout_seconds` | integer | `5` / `15` | Heartbeat cadence and peer staleness window. |
+| `heartbeat_interval` / `peer_timeout` | duration | `5` / `15` | Heartbeat cadence and peer staleness window. |
 
 The peer wire is protocol **3**; v2 peers receive `426 Upgrade Required`. Quota rules and per-instance usage ride on heartbeats as rule consensus, not an enforced shared budget. See [cluster.md](cluster.md).
 
@@ -122,7 +128,7 @@ export CACHETTE__LOG__LEVEL="info"
 - `server.tls_cert` and `server.tls_key` are set together or not at all.
 - `storage.fs.path` must not be empty; `cluster.cert_path` must not equal the storage root.
 - Duplicate instance names, unknown route targets and malformed quota rules are rejected with the offending name.
-- CDC requires a positive `avg_chunk_bytes`; `backfill_delay_ms` and `reservation_ttl_seconds` must be greater than zero.
+- CDC requires a positive `avg_chunk_bytes`; `backfill_delay_ms`, `reservation_ttl` and `reservation_max_lifetime` must be greater than zero.
 
 ## Inspecting the resolved configuration
 
@@ -137,7 +143,7 @@ export CACHETTE__LOG__LEVEL="info"
 `cachette serve` re-reads its config file on `SIGHUP` (Unix) without dropping connections. Reloadable in place:
 
 - `[auth]` policy and forge blocks, including secrets and tokens.
-- `[server]` admission knobs: `max_size`, `eviction`, `key_case`, `reservation_ttl_seconds`, `max_chunk_bytes`, `drain_grace_seconds`.
+- `[server]` admission knobs: `max_size`, `eviction`, `key_case`, `reservation_ttl`, `reservation_max_lifetime`, `max_chunk_bytes`, `drain_grace`.
 - `[storage.routes]` and `[[quota]]` rules.
 - `[log] level` — the active tracing filter is swapped in place.
 
@@ -152,7 +158,8 @@ external_url = "https://cache.example.com"
 data_path = "/var/lib/cachette/state"
 max_size = 0
 eviction = "lru"
-reservation_ttl_seconds = 3600
+reservation_ttl = 3600
+reservation_max_lifetime = 86400
 
 [auth]
 mode = "merge"

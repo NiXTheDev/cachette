@@ -145,6 +145,7 @@ pub struct ForgeAuthConfig {
     pub oidc_jwks_url: Option<String>,
     pub oidc_tenant_claim: Option<String>,
     pub oidc_require: Option<BTreeMap<String, String>>,
+    #[serde(rename = "oidc_leeway", alias = "oidc_leeway_seconds")]
     pub oidc_leeway_seconds: Option<u64>,
 }
 
@@ -257,7 +258,7 @@ pub(crate) fn normalize(doc: &mut Map<String, Value>) {
                     ("jwks_url", "oidc_jwks_url"),
                     ("tenant_claim", "oidc_tenant_claim"),
                     ("require", "oidc_require"),
-                    ("leeway_seconds", "oidc_leeway_seconds"),
+                    ("leeway_seconds", "oidc_leeway"),
                 ] {
                     if let Some(value) = issuer.get(from) {
                         block.entry(to.to_owned()).or_insert_with(|| value.clone());

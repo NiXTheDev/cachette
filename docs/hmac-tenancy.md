@@ -25,7 +25,7 @@ Blocks are keyed by the forge label and live under `[auth.forge]`:
 mode = "merge"
 
 # global OIDC knobs stay on the parent
-oidc_jwks_refresh_seconds = 1800
+oidc_jwks_refresh = 1800
 oidc_jwks_max_keys = 32
 oidc_jwks_ca_pem = "/etc/ssl/certs/ca-certificates.crt"
 
@@ -43,7 +43,7 @@ oidc_audiences = ["cachette"]
 oidc_jwks_url = "https://hangar.nixthedev.ru/api/actions/.well-known/keys"
 oidc_tenant_claim = "repository"
 oidc_require = { "repository" = "NiXTheDev/cachette" }
-oidc_leeway_seconds = 30
+oidc_leeway = 30
 
 [auth.forge.another-forge]
 hmac_secret = "its runner cache.secret"
@@ -64,7 +64,7 @@ Rules:
   secret use OIDC with an explicit token; self-hosted forges can use any of
   the three.
 - `oidc_audiences`, `oidc_jwks_url`, `oidc_tenant_claim`, `oidc_require` and
-  `oidc_leeway_seconds` are optional. The tenant claim defaults to
+  `oidc_leeway` are optional. The tenant claim defaults to
   `repository`; `oidc_require` narrows which identities are accepted.
 
 `doctor --migrate-config` maps v1.2 tables into this shape without removing
@@ -94,7 +94,7 @@ cachette tries each forge block's `hmac_secret` in turn with a constant-time
 comparison; the first match identifies the forge. The signed repo becomes the
 tenant, `<forge>|<owner/repo>`. An absent or empty repo is a 401, never a
 default tenant. Duplicate secrets across blocks are rejected at boot because
-identity must not depend on block order. `auth.hmac_max_age_seconds` is checked
+identity must not depend on block order. `auth.hmac_max_age` is checked
 against the run's start timestamp, so a long job with a short max age is
 rejected — set it to `0` to disable that freshness check.
 

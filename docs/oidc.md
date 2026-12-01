@@ -13,7 +13,7 @@ With OIDC verification those consumers can instead present a **short-lived JWT i
 
 `src/auth/mod.rs::require_auth` resolves mode (`hmac` / `bearer` / `merge`) and bears the request through:
 
-- `auth::hmac::verify` - Forgejo `Forgejo-Cache-*` headers, staleness window from `[auth] hmac_max_age_seconds`;
+- `auth::hmac::verify` - Forgejo `Forgejo-Cache-*` headers, staleness window from `[auth] hmac_max_age`;
 - `auth::bearer::verify` - static `[auth] tokens` (constant-time compare), the sqlite `TokenStore` (`/_internal/register`, `/revoke`, `/tokens`; digests only, with expiry and last-used tracking), or a self-minted HS256 JWT verified by signature against `[auth].secret` (the `cachette token mint buildx-jwt` shape; the server holds the key it was signed with, so no `[auth] tokens` listing is required).
 
 `auth::jwt.rs` mints/validates our **self-issued HS256** shape. That primitive is unrelated to OIDC and stays as is: it serves the v1 bearer gate (verified by signature, no static listing), the v2 Twirp gate, and `ops::mint` for `ACTIONS_RUNTIME_TOKEN`, all of which must keep speaking the go-actions-cache shape.
@@ -43,7 +43,7 @@ audiences = ["cachette"]
 # (GitHub-style claim names are used verbatim when present):
 require = { repository = "NiXTheDev/cachette" }
 # skew tolerated on exp/nbf checks:
-leeway_seconds = 30
+leeway = 30
 ```
 
 `require` is optional. Issuers/audiences are mandatory when `enabled`. Claim values are matched as exact strings against existing claim values - a JWT with array-valued claims must contain the value, and is otherwise rejected.
@@ -53,7 +53,7 @@ cachette performs **no per-run state**: verification is stateless (JWKS + checks
 ### JWKS handling
 
 - Keys fetched from `{issuer}/.well-known/jwks.json` **or** an explicit URL per issuer (`jwks_urls` map; some IdPs deviate and both formas are cheap).
-- Cache is `(issuer, kid) -> key`, refreshed on TWO triggers: a periodic TTL (`jwks_refresh_seconds`, default 1800), and **lifted on a unknown kid hit** (lazy refresh, singleflighted - one fetch in flight, other requests await or fail with the current knowledge cerated).
+- Cache is `(issuer, kid) -> key`, refreshed on TWO triggers: a periodic TTL (`jwks_refresh`, default 1800), and **lifted on a unknown kid hit** (lazy refresh, singleflighted - one fetch in flight, other requests await or fail with the current knowledge cerated).
 - Signature verification uses `aws_lc_rs::signature::RsaPublicKeyComponents` with RSA PKCS#1 SHA-256 (2048-8192-bit params). `aws-lc-rs` is the crypto provider rustls *already resolves in this tree* (default since rustls 0.23, see `cluster/tls_client.rs`), so this design promotes it to an explicit direct dependency. Zero new compilation units, but it is a direct dep addition - flagged for approval per the no-new-crates rule. (The original draft named `ring`: same API surface - aws-lc-rs is the maintained fork ring merged into - but wrong driver; corrected during implementation.)
 - `ES256`/`PS256` stays out of scope; single-alg keeps the pin meaningful.
 
@@ -76,8 +76,8 @@ issuers = []          # required when enabled
 audiences = []        # required when enabled
 jwks_urls = {}        # issuer -> explicit JWKS URL (optional)
 require = {}          # claim -> exact value (optional)
-leeway_seconds = 30
-jwks_refresh_seconds = 1800
+leeway = 30
+jwks_refresh = 1800
 jwks_max_keys = 32
 jwks_ca_pem = ""      # path to PEM bundle; required when enabled
 ```
@@ -114,7 +114,7 @@ The v1.2 shape makes the issuer the block:
 ```toml
 [auth.oidc]
 enabled = true
-jwks_refresh_seconds = 1800
+jwks_refresh = 1800
 jwks_max_keys = 32
 jwks_ca_pem = "/etc/ssl/certs/ca-certificates.crt"   # default trust roots
 
@@ -124,7 +124,7 @@ jwks_url = "https://hangar.nixthedev.ru/api/actions/.well-known/keys"
 # the claim whose VALUE is the tenant (workstream F); default "repository"
 tenant_claim = "repository"
 require = { "repository" = "NiXTheDev/cachette" }    # optional narrowing
-leeway_seconds = 30
+leeway = 30
 ca_pem = "/etc/ssl/certs/private-root.pem"           # overrides the default roots
 
 [auth.oidc."https://keycloak.example.org/realms/ci"]
@@ -135,8 +135,8 @@ require = { "groups" = "ci" }
 
 TOML allows the parent table plus any number of quoted sub-tables, so one `[auth.oidc]` parent carries the global knobs while each issuer is its own block.
 
-- **Per issuer:** `audiences` (required), `jwks_url` (defaults to `{issuer}/.well-known/jwks.json`), `tenant_claim` (default `repository`), `require`, `leeway_seconds`, and `ca_pem` (overrides the global roots for a private-CA issuer).
-- **Global:** `enabled`, `jwks_refresh_seconds`, `jwks_max_keys`, `jwks_ca_pem` (the default trust roots).
+- **Per issuer:** `audiences` (required), `jwks_url` (defaults to `{issuer}/.well-known/jwks.json`), `tenant_claim` (default `repository`), `require`, `leeway`, and `ca_pem` (overrides the global roots for a private-CA issuer).
+- **Global:** `enabled`, `jwks_refresh`, `jwks_max_keys`, `jwks_ca_pem` (the default trust roots).
 
 Implementation note: serde's `flatten` cannot be combined with `deny_unknown_fields`, so the issuer map is a `#[serde(flatten)] BTreeMap<String, OidcIssuerConfig>` on a parent struct that drops `deny_unknown_fields`; each issuer block keeps `deny_unknown_fields`, so an unknown key *inside* a block is still rejected, and the parent's own key set is validated explicitly against the known global keys.
 
