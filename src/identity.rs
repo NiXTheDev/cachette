@@ -101,6 +101,20 @@ impl Identity {
         }
     }
 
+    /// Read an identity that already exists without ever creating or
+    /// regenerating one. `Ok(None)` means neither half is present yet (the
+    /// normal first-boot state); a partial or inconsistent pair is still an
+    /// [`IdentityError::Invalid`] so a broken identity is never mistaken for
+    /// "not generated yet" or silently repaired.
+    pub fn load_existing(dir: &Path) -> Result<Option<Self>, IdentityError> {
+        let key_path = dir.join(KEY_FILE);
+        let cert_path = dir.join(CERT_FILE);
+        match (key_path.is_file(), cert_path.is_file()) {
+            (false, false) => Ok(None),
+            _ => Self::load(dir, &key_path, &cert_path).map(Some),
+        }
+    }
+
     /// Read an existing pair; every inconsistency is [`IdentityError::Invalid`]
     /// rather than a regeneration.
     fn load(dir: &Path, key_path: &Path, cert_path: &Path) -> Result<Self, IdentityError> {

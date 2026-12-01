@@ -450,12 +450,40 @@ async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
     let path = &config.storage.fs.path;
     println!("config: ok");
 
-    // Data directory writable.
-    match probe_writable(path) {
-        Ok(()) => println!("data dir: writable ({})", path.display()),
+    // Probe the control directory and every payload root without creating or
+    // writing anything: doctor is safe to run against a live server's tree.
+    // A missing directory is the normal pre-first-boot state, not a failure.
+    let state_dir = config.state_dir();
+    match probe_path(&state_dir) {
+        Ok(()) => println!("data dir: writable ({})", state_dir.display()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            println!("data dir: not created yet ({})", state_dir.display());
+        }
         Err(err) => {
             failures += 1;
-            println!("data dir: NOT writable ({}): {err}", path.display());
+            println!("data dir: NOT writable ({}): {err}", state_dir.display());
+        }
+    }
+    for instance in &config.storage.instances {
+        match probe_path(&instance.path) {
+            Ok(()) => println!(
+                "payload root {}: writable ({})",
+                instance.name,
+                instance.path.display()
+            ),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => println!(
+                "payload root {}: not created yet ({})",
+                instance.name,
+                instance.path.display()
+            ),
+            Err(err) => {
+                failures += 1;
+                println!(
+                    "payload root {}: NOT writable ({}): {err}",
+                    instance.name,
+                    instance.path.display()
+                );
+            }
         }
     }
 
@@ -474,16 +502,17 @@ async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
         }
     }
 
-    // Identity: present (generated on first boot) + fingerprint.
-    match Identity::load_or_generate(
-        &config.cert_path(),
-        config.cluster.node_id.as_deref(),
-        config.cluster.advertise_addr.as_deref(),
-    ) {
-        Ok(identity) => println!(
+    // Identity: read only. A pair is generated on first boot, so its absence
+    // is normal and never a failure; a partial or inconsistent pair is.
+    match Identity::load_existing(&config.cert_path()) {
+        Ok(Some(identity)) => println!(
             "identity: ok (fingerprint {}, {})",
             identity.fingerprint(),
             identity.cert_path().display()
+        ),
+        Ok(None) => println!(
+            "identity: not generated yet (created on first boot) ({})",
+            config.cert_path().display()
         ),
         Err(err) => {
             failures += 1;
@@ -581,21 +610,32 @@ async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
     Ok(if failures == 0 { 0 } else { FAILED })
 }
 
-/// Write and remove a probe file to prove `dir` is writable.
-fn probe_writable(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let probe = dir.join(format!(".cachette-doctor-{}", std::process::id()));
-    std::fs::write(&probe, b"cachette-doctor")?;
-    std::fs::remove_file(&probe)
+/// Read-only stand-in for the old write-a-probe check: confirm `dir` exists,
+/// is a directory, and is not marked read-only. Never creates or writes a file
+/// (the test used to leave a `.cachette-doctor-*` probe behind).
+fn probe_path(dir: &Path) -> io::Result<()> {
+    let metadata = std::fs::metadata(dir)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::other("not a directory"));
+    }
+    if metadata.permissions().readonly() {
+        return Err(io::Error::other("read-only"));
+    }
+    Ok(())
 }
 
 /// `(integrity_ok, accounted_bytes, db_exists)` for the SQLite index at `db`.
+/// Opens read-only so a doctor run cannot create a DB, journal, or WAL file.
 fn sqlite_report(db: &Path) -> io::Result<(bool, u64, bool)> {
-    if !db.is_file() {
-        return Ok((true, 0, false));
-    }
-    let conn = rusqlite::Connection::open(db)
-        .map_err(|err| io::Error::other(format!("open {}: {err}", db.display())))?;
+    let conn =
+        match rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        {
+            Ok(conn) => conn,
+            Err(_) if !db.is_file() => return Ok((true, 0, false)),
+            Err(err) => {
+                return Err(io::Error::other(format!("open {}: {err}", db.display())));
+            }
+        };
     let integrity: String = conn
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(|err| io::Error::other(format!("integrity_check: {err}")))?;

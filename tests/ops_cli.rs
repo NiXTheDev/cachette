@@ -278,17 +278,45 @@ fn gc_sweeps_an_old_orphan_blob() {
 }
 
 #[test]
-fn doctor_ok_on_fixture_and_nonzero_on_bad_config() {
+fn doctor_is_read_only_and_nonzero_on_bad_config() {
     let dir = TestDir::new("doctor");
     let data = data_dir(dir.path());
     seed_entry(&data, "k", b"v");
     let config = write_config(dir.path(), "127.0.0.1:0", false);
+
+    // No identity yet: doctor reports it without generating one, and never
+    // creates identity files, probe files, journals or WAL files of its own.
     let (code, out) = run_cli(&config, &["doctor"]);
     assert_eq!(code, 0, "doctor ok: {out}");
     assert!(out.contains("config: ok"), "{out}");
     assert!(out.contains("data dir: writable"), "{out}");
     assert!(out.contains("sqlite: ok"), "{out}");
-    assert!(out.contains("identity: ok"), "{out}");
+    assert!(out.contains("identity: not generated yet"), "{out}");
+    let identity_dir = data.join("identity");
+    let identity_files_exist =
+        || identity_dir.join("key.pem").is_file() || identity_dir.join("cert.pem").is_file();
+    assert!(
+        !identity_files_exist(),
+        "doctor must not generate identity: {out}"
+    );
+    assert!(
+        !std::fs::read_dir(&data)
+            .expect("read fixture")
+            .any(|entry| entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .contains("cachette-doctor")),
+        "doctor must not write probe files: {out}"
+    );
+
+    // Once the identity exists (minted by the explicit `identity` command),
+    // doctor reports its fingerprint and still exits zero.
+    let (code, out) = run_cli(&config, &["identity"]);
+    assert_eq!(code, 0, "mint identity: {out}");
+    let (code, out) = run_cli(&config, &["doctor"]);
+    assert_eq!(code, 0, "doctor with identity: {out}");
+    assert!(out.contains("identity: ok (fingerprint"), "{out}");
 
     // A bad config never reaches the doctor body: `config::load` fails first.
     let bad = TestDir::new("doctor-bad");
