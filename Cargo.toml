@@ -9,10 +9,12 @@ aws-lc-rs = "^1.18"
 axum = "^0.8"
 base64 = "^0.23"
 blake3 = "^1.8"
+bytes = "^1"
 clap = { version = "^4.6", features = ["derive"] }
 flate2 = "^1.1"
 fs2 = "^0.4"
 hmac = "^0.13"
+http-body = "^1.1"
 mdns-sd = "^0.22"
 rcgen = { version = "^0.14", default-features = false, features = [
     "crypto",

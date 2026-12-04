@@ -20,8 +20,10 @@ mod v1;
 mod v2_download;
 mod v2_upload;
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 
 use axum::Json;
 use axum::Router;
@@ -31,10 +33,13 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, reques
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
+use bytes::Buf;
+use http_body::{Frame, SizeHint};
 
 use crate::auth;
 use crate::cluster::{PEER_PROTOCOL_HEADER, PEER_PROTOCOL_VERSION};
 use crate::error::ApiError;
+use crate::metrics::Metrics;
 use crate::state::AppState;
 use crate::tls::{PeerCert, PeerPins};
 
@@ -145,28 +150,80 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-/// Count one request into `requests_total{route,code}` and the byte counters
-/// (sizes only — request/response BODIES are never logged or buffered here).
-///
-/// `bytes_in`/`bytes_out` prefer the `Content-Length` header, then fall back to
-/// the body's exact size hint (accurate for buffered bodies even when no header
-/// is present, e.g. proxied or in-process). A truly streaming/unknown-length
-/// body contributes 0 — still a sane, non-negative counter.
-async fn record_metrics(State(state): State<AppState>, request: Request, next: Next) -> Response {
+/// Which direction a [`CountingBody`] measures.
+#[derive(Clone, Copy)]
+enum Direction {
+    In,
+    Out,
+}
+
+/// Wraps a request or response body and adds each frame's bytes to the metric
+/// as they stream past. Unlike a `Content-Length` read, this counts the bytes
+/// that actually travel, including chunked uploads and relayed downloads.
+struct CountingBody {
+    inner: axum::body::Body,
+    metrics: Arc<Metrics>,
+    direction: Direction,
+}
+
+impl HttpBody for CountingBody {
+    type Data = axum::body::Bytes;
+    type Error = <axum::body::Body as HttpBody>::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let bytes = data.remaining() as u64;
+                    match this.direction {
+                        Direction::In => this.metrics.add_bytes_in(bytes),
+                        Direction::Out => this.metrics.add_bytes_out(bytes),
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            other => other,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+}
+
+/// Count one request into `requests_total{route,code}` and wrap both bodies so
+/// `bytes_in`/`bytes_out` accumulate the bytes actually sent over the wire.
+async fn record_metrics(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let path = request.uri().path().to_owned();
-    let bytes_in = declared_len(request.headers())
-        .or_else(|| request.body().size_hint().exact())
-        .unwrap_or(0);
+    let incoming = std::mem::replace(request.body_mut(), axum::body::Body::empty());
+    *request.body_mut() = axum::body::Body::new(CountingBody {
+        inner: incoming,
+        metrics: state.metrics.clone(),
+        direction: Direction::In,
+    });
     let response = next.run(request).await;
-    let (parts, body) = response.into_parts();
-    let bytes_out = declared_len(&parts.headers)
-        .or_else(|| body.size_hint().exact())
-        .unwrap_or(0);
-    let code = parts.status.as_u16();
-    state.metrics.record_request(&path, code);
-    state.metrics.add_bytes_in(bytes_in);
-    state.metrics.add_bytes_out(bytes_out);
-    Response::from_parts(parts, body)
+    state
+        .metrics
+        .record_request(&path, response.status().as_u16());
+    let (parts, outgoing) = response.into_parts();
+    let counted = axum::body::Body::new(CountingBody {
+        inner: outgoing,
+        metrics: state.metrics.clone(),
+        direction: Direction::Out,
+    });
+    (parts, counted).into_response()
 }
 
 /// Refuse NEW uploads with `503 + Retry-After` while the node is draining
@@ -211,14 +268,6 @@ fn starts_new_upload(request: &Request) -> bool {
             .is_some_and(|method| method.ends_with("CreateCacheEntry")),
         None => false,
     }
-}
-
-/// Parse a `Content-Length` header, if present and well-formed.
-fn declared_len(headers: &axum::http::HeaderMap) -> Option<u64> {
-    headers
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
 }
 
 /// HMAC secret for v2 capability URLs (task 24 mints, tasks 25/26 validate).
