@@ -184,7 +184,10 @@ known_hosts. For high-traffic caches, mount the remote filesystem
 
 All remote stores require `ca_pem` for `https` endpoints (and Azure's default
 public endpoint is https): the same explicit-trust posture as OIDC's
-`jwks_ca_pem`. Config secrets are masked in `--print-config`.
+`jwks_ca_pem`. Config secrets are masked in `--print-config`. The shared HTTP
+client retries idempotent methods (GET/HEAD/PUT/DELETE) up to three times with
+exponential backoff on transport failures and 429/5xx replies; POST and
+streamed responses whose body has already started are never replayed.
 
 ### Capabilities and the adapter seam
 

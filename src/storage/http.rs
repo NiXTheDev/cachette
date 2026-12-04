@@ -2,9 +2,9 @@
 //!
 //! The project already pulls in `hyper` through axum, but a direct dependency
 //! would need a registry fetch, so this is a deliberately narrow client over
-//! `tokio::net` + `tokio-rustls`: one request, one response, no pooling. Blob
-//! operations are a handful of large requests per artifact; that trade is
-//! worth avoiding a new crate.
+//! `tokio::net` + `tokio-rustls`: a fresh connection per request, no pooling,
+//! with bounded retries for idempotent methods. Blob operations are a handful
+//! of large requests per artifact; that trade is worth avoiding a new crate.
 
 use std::io::{self, Seek, Write};
 use std::path::Path;
@@ -21,6 +21,8 @@ use rustls::{ClientConfig as RustlsClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
 /// Request body. `FileRange` streams from disk without buffering the payload.
+/// Copy so an idempotent request can be replayed after a transient failure.
+#[derive(Clone, Copy)]
 pub enum Body<'a> {
     Empty,
     Bytes(&'a [u8]),
@@ -37,6 +39,41 @@ pub type Headers<'a> = Vec<(&'a str, String)>;
 /// Whole-request budget (connect + TLS + headers + body). Large blob uploads
 /// are streamed, so five minutes is generous without being unbounded.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Idempotent methods may be replayed after a transient failure. POST is not
+/// (copyparty's handshake uses it), so it keeps the original one-shot path.
+const MAX_ATTEMPTS: usize = 3;
+const RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(50);
+const RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn retryable_method(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD" | "PUT" | "DELETE")
+}
+
+fn retryable_status(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
+fn retryable_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+    )
+}
+
+fn backoff(attempt: usize) -> std::time::Duration {
+    RETRY_BASE
+        .saturating_mul(1u32 << attempt.min(5))
+        .min(RETRY_CAP)
+}
 
 /// Parsed response head. `body` is a short prefix kept for error messages and
 /// JSON replies; large bodies go straight to a [`BodyWriter`].
@@ -157,6 +194,25 @@ impl BodyWriter for FileWriter {
     }
 }
 
+/// Wraps the caller's writer so retry logic can tell whether any body bytes
+/// already landed. Once they have, replaying would duplicate bytes, so the
+/// last error is returned as-is instead.
+struct TrackedWriter<'a> {
+    inner: &'a mut (dyn BodyWriter + Send),
+    wrote: bool,
+}
+
+impl BodyWriter for TrackedWriter<'_> {
+    fn set_head(&mut self, status: u16, headers: &[(String, String)]) -> io::Result<()> {
+        self.inner.set_head(status, headers)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.wrote = true;
+        self.inner.write(bytes)
+    }
+}
+
 /// TLS configuration for https endpoints. A CA bundle is required: the same
 /// posture as OIDC's `jwks_ca_pem`, so an untuned install never trusts the
 /// ambient system store by accident.
@@ -203,7 +259,8 @@ impl HttpClient {
     }
 
     /// Send one request, collecting a bounded response body. For large
-    /// downloads use [`Self::send_to`].
+    /// downloads use [`Self::send_to`]. A fresh buffer per attempt makes
+    /// replay of idempotent methods safe, including after a 5xx body.
     pub async fn send(
         &self,
         method: &'static str,
@@ -211,14 +268,81 @@ impl HttpClient {
         headers: Headers<'_>,
         body: Body<'_>,
     ) -> io::Result<Response> {
-        let mut out = Vec::new();
-        self.send_to(method, url, headers, body, &mut out).await
+        let replayable = retryable_method(method);
+        for attempt in 0..MAX_ATTEMPTS {
+            let mut out = Vec::new();
+            let attempt_headers: Headers<'_> = headers
+                .iter()
+                .map(|(key, value)| (*key, value.clone()))
+                .collect();
+            let result = self
+                .attempt(method, url, attempt_headers, body, &mut out)
+                .await;
+            let should_retry = replayable
+                && attempt + 1 < MAX_ATTEMPTS
+                && match &result {
+                    Ok(response) => retryable_status(response.status),
+                    Err(err) => retryable_error(err),
+                };
+            if !should_retry {
+                return result;
+            }
+            tracing::debug!(attempt = attempt + 1, %method, %url, "retrying storage request");
+            tokio::time::sleep(backoff(attempt)).await;
+        }
+        unreachable!("the loop returns on its final attempt")
     }
 
     /// Send one request, streaming the response into `writer`. Every phase —
     /// connect, TLS handshake, headers and body — shares one wall-clock
     /// budget, so a dead storage server cannot wedge a request handler.
+    /// Idempotent methods get up to [`MAX_ATTEMPTS`] tries with exponential
+    /// backoff. A retry is only allowed before any body bytes reached
+    /// `writer`, so a partial stream can never be duplicated.
     pub async fn send_to(
+        &self,
+        method: &'static str,
+        url: &str,
+        headers: Headers<'_>,
+        body: Body<'_>,
+        writer: &mut (dyn BodyWriter + Send),
+    ) -> io::Result<Response> {
+        let replayable = retryable_method(method);
+        for attempt in 0..MAX_ATTEMPTS {
+            let mut tracked = TrackedWriter {
+                inner: writer,
+                wrote: false,
+            };
+            let attempt_headers: Headers<'_> = headers
+                .iter()
+                .map(|(key, value)| (*key, value.clone()))
+                .collect();
+            let result = self
+                .attempt(method, url, attempt_headers, body, &mut tracked)
+                .await;
+            let should_retry = replayable
+                && !tracked.wrote
+                && attempt + 1 < MAX_ATTEMPTS
+                && match &result {
+                    Ok(response) => retryable_status(response.status),
+                    Err(err) => retryable_error(err),
+                };
+            if !should_retry {
+                return result;
+            }
+            tracing::debug!(
+                attempt = attempt + 1,
+                %method,
+                %url,
+                "retrying idempotent storage request"
+            );
+            tokio::time::sleep(backoff(attempt)).await;
+        }
+        unreachable!("the loop returns on its final attempt")
+    }
+
+    /// One timed attempt. Every phase shares the whole-request budget.
+    async fn attempt(
         &self,
         method: &'static str,
         url: &str,
@@ -466,4 +590,94 @@ async fn read_body<R: tokio::io::AsyncBufRead + Unpin>(
         return Err(io::Error::other("HTTP response body too large"));
     }
     push(&buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    /// One connection per reply, so each retry sees a fresh request.
+    async fn mock(statuses: Vec<u16>) -> (String, tokio::task::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let handle = tokio::spawn(async move {
+            let mut seen = 0;
+            for status in statuses {
+                let (socket, _) = listener.accept().await.expect("accept");
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.expect("head") == 0 {
+                        break;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                seen += 1;
+                let reply = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+                stream
+                    .get_mut()
+                    .write_all(reply.as_bytes())
+                    .await
+                    .expect("reply");
+            }
+            seen
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn idempotent_requests_retry_server_errors() {
+        let (url, server) = mock(vec![503, 200]).await;
+        let client = HttpClient::new(None).expect("client");
+        let response = client
+            .send("GET", &url, vec![], Body::Empty)
+            .await
+            .expect("send");
+        assert_eq!(response.status, 200);
+        assert_eq!(server.await.expect("server"), 2, "the 503 was retried once");
+    }
+
+    #[tokio::test]
+    async fn post_and_client_errors_are_not_retried() {
+        let (url, server) = mock(vec![503]).await;
+        let client = HttpClient::new(None).expect("client");
+        let response = client
+            .send("POST", &url, vec![], Body::Empty)
+            .await
+            .expect("send");
+        assert_eq!(response.status, 503);
+        assert_eq!(server.await.expect("server"), 1, "POST is not idempotent");
+
+        let (url, server) = mock(vec![404]).await;
+        let response = client
+            .send("GET", &url, vec![], Body::Empty)
+            .await
+            .expect("send");
+        assert_eq!(response.status, 404);
+        assert_eq!(server.await.expect("server"), 1, "404 is not transient");
+    }
+
+    #[tokio::test]
+    async fn streaming_does_not_replay_after_a_body_has_landed() {
+        let (url, server) = mock(vec![503]).await;
+        let client = HttpClient::new(None).expect("client");
+        let mut out = Vec::new();
+        let response = client
+            .send_to("GET", &url, vec![], Body::Empty, &mut out)
+            .await
+            .expect("send_to");
+        assert_eq!(response.status, 503);
+        assert_eq!(
+            server.await.expect("server"),
+            1,
+            "a partial stream is never replayed"
+        );
+    }
 }
