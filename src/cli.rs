@@ -67,6 +67,9 @@ pub enum Command {
         /// Storage instance to operate on (default: `default`).
         #[arg(long, value_name = "name")]
         storage: Option<String>,
+        /// Restrict to one resolved namespace (e.g. `ci|repo`).
+        #[arg(short = 'n', long, value_name = "ns")]
+        namespace: Option<String>,
         /// Emit one JSON document instead of human-readable lines.
         #[arg(long)]
         json: bool,
@@ -76,6 +79,9 @@ pub enum Command {
         /// Storage instance to operate on (default: `default`).
         #[arg(long, value_name = "name")]
         storage: Option<String>,
+        /// Restrict to one resolved namespace (e.g. `ci|repo`).
+        #[arg(short = 'n', long, value_name = "ns")]
+        namespace: Option<String>,
         /// `list` or `prune`.
         #[command(subcommand)]
         action: CacheCommand,
@@ -85,6 +91,9 @@ pub enum Command {
         /// Storage instance to operate on (default: `default`).
         #[arg(long, value_name = "name")]
         storage: Option<String>,
+        /// Restrict to one resolved namespace (e.g. `ci|repo`).
+        #[arg(short = 'n', long, value_name = "ns")]
+        namespace: Option<String>,
         /// Emit one JSON document instead of human-readable lines.
         #[arg(long)]
         json: bool,
@@ -403,6 +412,17 @@ mod tests {
             Cli::try_parse_from(["cachette", "verify"]).unwrap().command,
             Some(Command::Verify {
                 storage: None,
+                namespace: None,
+                json: false
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["cachette", "verify", "-n", "ci|repo"])
+                .unwrap()
+                .command,
+            Some(Command::Verify {
+                storage: None,
+                namespace: Some(String::from("ci|repo")),
                 json: false
             })
         );
@@ -410,6 +430,7 @@ mod tests {
             Cli::try_parse_from(["cachette", "gc"]).unwrap().command,
             Some(Command::Gc {
                 storage: None,
+                namespace: None,
                 json: false
             })
         );
@@ -426,6 +447,7 @@ mod tests {
                 .command,
             Some(Command::Cache {
                 storage: None,
+                namespace: None,
                 action: CacheCommand::List { json: true }
             })
         );
@@ -435,6 +457,7 @@ mod tests {
                 .command,
             Some(Command::Cache {
                 storage: None,
+                namespace: None,
                 action: CacheCommand::Prune {
                     older_than: String::from("7d"),
                     dry_run: false,

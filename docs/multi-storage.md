@@ -333,7 +333,10 @@ been generated yet without creating one, and opens the SQLite index read-only.
 `--print-config` lists every instance, its floor and its route rules, with
 secrets masked. `doctor`, `verify` and `gc` accept `--json` and emit one JSON
 document (with named checks and `ok`/`info`/`warn`/`fail` statuses for doctor);
-exit codes are unchanged. Offline commands (`gc`, `verify`, `cache`)
+exit codes are unchanged. `cache`, `verify` and `gc` accept `-n`/`--namespace`
+to restrict work to one resolved namespace; without it they operate on the
+legacy namespace, which appears as `null` in JSON output. Offline commands
+(`gc`, `verify`, `cache`)
 take `--storage <name>`, default to `default`, and acquire that instance's
 lock. SIGHUP reloads routes and quotas; instances and forge auth blocks need a
 restart.

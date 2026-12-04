@@ -121,7 +121,7 @@ fn run_cli(config: &Path, args: &[&str]) -> (i32, String) {
 /// Parse the first JSON document in a combined stdout+stderr capture.
 fn json_output(out: &str) -> serde_json::Value {
     let start = out
-        .find('{')
+        .find(['{', '['])
         .unwrap_or_else(|| panic!("no JSON document in output: {out}"));
     serde_json::from_str(&out[start..]).unwrap_or_else(|err| panic!("bad JSON: {err}\n{out}"))
 }
@@ -303,6 +303,60 @@ fn gc_sweeps_an_old_orphan_blob() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("orphan_blobs_swept: 1"), "{out}");
     assert!(!orphan.exists(), "orphan swept");
+}
+
+#[test]
+fn maintenance_commands_filter_by_namespace() {
+    let dir = TestDir::new("ns-filter");
+    let data = data_dir(dir.path());
+    block_on(async {
+        let storage =
+            FsStorage::open_cdc_with_db(&data, data.join("cachette.db"), None).expect("open");
+        let stream: ByteStream<'static> = Box::pin(Cursor::new(b"default".to_vec()));
+        storage.put_stream("shared-key", stream).await.expect("put");
+        storage.finalize("shared-key").await.expect("finalize");
+        let tenant = storage.scoped("ci|repo");
+        let stream: ByteStream<'static> = Box::pin(Cursor::new(b"tenant".to_vec()));
+        tenant
+            .put_stream("tenant-key", stream)
+            .await
+            .expect("tenant put");
+        tenant
+            .finalize("tenant-key")
+            .await
+            .expect("tenant finalize");
+    });
+    let config = write_config(dir.path(), "127.0.0.1:0", false);
+
+    let (code, out) = run_cli(&config, &["cache", "list", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let all = json_output(&out);
+    let all = all.as_array().expect("array");
+    assert_eq!(all.len(), 1, "{out}");
+    assert_eq!(
+        all[0]["key"], "shared-key",
+        "default view is the legacy namespace"
+    );
+
+    let (code, out) = run_cli(&config, &["cache", "-n", "ci|repo", "list", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let rows = json_output(&out);
+    let rows = rows.as_array().expect("array");
+    assert_eq!(rows.len(), 1, "{out}");
+    assert_eq!(rows[0]["key"], "tenant-key", "{out}");
+    assert_eq!(rows[0]["namespace"], "ci|repo", "{out}");
+
+    let (code, out) = run_cli(&config, &["cache", "-n", "ci|repo", "list"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("tenant-key"), "{out}");
+    assert!(!out.contains("shared-key"), "{out}");
+
+    let (code, out) = run_cli(&config, &["verify", "--json", "-n", "ci|repo"]);
+    assert_eq!(code, 0, "{out}");
+    let report = json_output(&out);
+    assert_eq!(report["namespace"], "ci|repo", "{out}");
+    assert_eq!(report["total"], 1, "{out}");
+    assert_eq!(report["entries"][0]["key"], "tenant-key", "{out}");
 }
 
 #[test]

@@ -127,9 +127,31 @@ impl Drop for DataDirLock {
 pub fn run(command: &Command, config: &Config) -> Result<i32, Box<dyn Error>> {
     match command {
         Command::Identity { action } => identity(action.as_ref(), config),
-        Command::Verify { storage, json } => block_on(verify(config, storage.as_deref(), *json)),
-        Command::Cache { action, storage } => block_on(cache(action, config, storage.as_deref())),
-        Command::Gc { storage, json } => block_on(gc(config, storage.as_deref(), *json)),
+        Command::Verify {
+            storage,
+            namespace,
+            json,
+        } => block_on(verify(
+            config,
+            storage.as_deref(),
+            namespace.as_deref(),
+            *json,
+        )),
+        Command::Cache {
+            action,
+            storage,
+            namespace,
+        } => block_on(cache(
+            action,
+            config,
+            storage.as_deref(),
+            namespace.as_deref(),
+        )),
+        Command::Gc {
+            storage,
+            namespace,
+            json,
+        } => block_on(gc(config, storage.as_deref(), namespace.as_deref(), *json)),
         Command::Doctor { action, json } => match action {
             None => block_on(doctor(config, *json)),
             Some(DoctorCommand::Migrate {
@@ -286,10 +308,12 @@ fn acquire(dir: &Path) -> Result<DataDirLock, i32> {
 async fn verify(
     config: &Config,
     storage_name: Option<&str>,
+    namespace: Option<&str>,
     json: bool,
 ) -> Result<i32, Box<dyn Error>> {
     // Read-only: WAL readers can inspect the live index while the server runs.
     let storage = open_named_storage(config, storage_name, true)?;
+    let storage = namespace.map(|ns| storage.scoped(ns)).unwrap_or(storage);
     let reports = storage.verify_all()?;
     let bad = reports.iter().filter(|report| !report.is_ok()).count();
     if json {
@@ -305,6 +329,7 @@ async fn verify(
         println!(
             "{}",
             serde_json::to_string_pretty(&VerifyJson {
+                namespace,
                 total: reports.len(),
                 bad,
                 entries,
@@ -335,6 +360,7 @@ async fn verify(
 /// Serializable shape of `verify --json`.
 #[derive(serde::Serialize)]
 struct VerifyJson<'a> {
+    namespace: Option<&'a str>,
     total: usize,
     bad: usize,
     entries: Vec<VerifyEntryJson<'a>>,
@@ -372,6 +398,7 @@ async fn cache(
     action: &CacheCommand,
     config: &Config,
     storage_name: Option<&str>,
+    namespace: Option<&str>,
 ) -> Result<i32, Box<dyn Error>> {
     // Listing and dry-run pruning only read the WAL snapshot, so they work
     // while the server is running. Real pruning still needs the data-dir lock.
@@ -386,6 +413,7 @@ async fn cache(
         }
     };
     let storage = open_named_storage(config, storage_name, readonly)?;
+    let storage = namespace.map(|ns| storage.scoped(ns)).unwrap_or(storage);
     match action {
         CacheCommand::List { json } => {
             let entries = storage.list().await?;
@@ -393,6 +421,7 @@ async fn cache(
                 let rows: Vec<EntryJson<'_>> = entries
                     .iter()
                     .map(|entry| EntryJson {
+                        namespace,
                         key: entry.key.as_str(),
                         size: entry.size,
                         created_at: entry.created_at,
@@ -458,6 +487,7 @@ async fn cache(
 /// Serializable entry row for `cache --json`.
 #[derive(serde::Serialize)]
 struct EntryJson<'a> {
+    namespace: Option<&'a str>,
     key: &'a str,
     size: u64,
     created_at: u64,
@@ -469,6 +499,7 @@ struct EntryJson<'a> {
 async fn gc(
     config: &Config,
     storage_name: Option<&str>,
+    namespace: Option<&str>,
     json: bool,
 ) -> Result<i32, Box<dyn Error>> {
     let _lock = match acquire(&config.state_dir()) {
@@ -476,12 +507,14 @@ async fn gc(
         Err(code) => return Ok(code),
     };
     let storage = open_named_storage(config, storage_name, false)?;
+    let storage = namespace.map(|ns| storage.scoped(ns)).unwrap_or(storage);
     let reaper = Reaper::new(Duration::from_secs(config.cache.reservation_ttl_seconds));
     let report = reaper.sweep_once(&storage).await?;
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&GcJson {
+                namespace,
                 reservations_reaped: report.reservations_reaped,
                 orphan_blobs_swept: report.orphan_blobs_swept,
                 orphan_chunks_swept: report.orphan_chunks_swept,
@@ -501,7 +534,8 @@ async fn gc(
 
 /// Serializable shape of `gc --json`.
 #[derive(serde::Serialize)]
-struct GcJson {
+struct GcJson<'a> {
+    namespace: Option<&'a str>,
     reservations_reaped: u64,
     orphan_blobs_swept: u64,
     orphan_chunks_swept: u64,
