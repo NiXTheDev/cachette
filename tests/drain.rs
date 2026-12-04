@@ -118,6 +118,7 @@ fn state_with(identity: &Identity, storage: &Arc<MemoryStorage>, draining: bool)
         min_free: MinFree::Fraction(0.2),
         reservation_ttl_seconds: 3600,
         reservation_max_lifetime_seconds: 24 * 3600,
+        verify_digest_on_read: false,
         key_case: KeyCase::Preserve,
         signed_url_ttl_seconds: 900,
         max_chunk_bytes: 64 * 1024 * 1024,

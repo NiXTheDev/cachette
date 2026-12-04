@@ -505,6 +505,58 @@ async fn re_reserve_resumes_the_same_cache_id_and_keeps_staged_chunks() {
 }
 
 #[tokio::test]
+async fn read_time_digest_verification_refuses_corrupted_full_downloads() {
+    async fn scenario(verify: bool) -> StatusCode {
+        let (state, dir) = fs_state().await;
+        state.with_cache_limits(|limits| limits.verify_digest_on_read = verify);
+        let app = routes::router(state);
+        let id = reserve(&app, "digest-key", "v1").await;
+        let payload = b"known bytes";
+        let end = payload.len() as u64 - 1;
+        assert_eq!(
+            patch(&app, &id, 0, end, payload.len(), 0xAA).await.status,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            commit(&app, &id, payload.len() as u64).await.status,
+            StatusCode::NO_CONTENT
+        );
+
+        let mut blobs = std::fs::read_dir(dir.path().join("blobs"))
+            .expect("blobs dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect::<Vec<_>>();
+        assert_eq!(blobs.len(), 1, "one published blob");
+        let blob = blobs.remove(0);
+        let mut bytes = std::fs::read(&blob).expect("read blob");
+        bytes[0] ^= 0xff;
+        std::fs::write(&blob, &bytes).expect("corrupt blob");
+
+        let reply = call(
+            &app,
+            "GET",
+            &signed_url("digest-key"),
+            Some(TOKEN),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        reply.status
+    }
+
+    assert_eq!(
+        scenario(true).await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "opt-in verification refuses a corrupted full download"
+    );
+    assert_eq!(
+        scenario(false).await,
+        StatusCode::OK,
+        "verification is opt-in"
+    );
+}
+
+#[tokio::test]
 async fn reserved_entry_is_invisible_to_find_until_commit() {
     let app = routes::router(fixture_state().await);
     let reserve = call(

@@ -48,6 +48,9 @@ pub struct ServerConfig {
         alias = "reservation_max_lifetime_seconds"
     )]
     pub reservation_max_lifetime_seconds: Option<u64>,
+    /// Read-time digest verification toggle, accepted in the legacy
+    /// `[server]` shape that `config example` emits.
+    pub verify_digest_on_read: Option<bool>,
     /// v1.3: old `[log]` keys, copied here at load time.
     pub level: Option<String>,
     pub format: Option<String>,
@@ -68,6 +71,7 @@ impl Default for ServerConfig {
             key_case: None,
             reservation_ttl_seconds: None,
             reservation_max_lifetime_seconds: None,
+            verify_digest_on_read: None,
             level: None,
             format: None,
         }
@@ -189,6 +193,9 @@ pub struct CacheConfig {
         alias = "reservation_max_lifetime_seconds"
     )]
     pub reservation_max_lifetime_seconds: u64,
+    /// Hash each full-body download and refuse to serve it when the bytes no
+    /// longer match the digest recorded at publish time (bitrot guard).
+    pub verify_digest_on_read: bool,
 }
 
 impl Default for CacheConfig {
@@ -199,6 +206,7 @@ impl Default for CacheConfig {
             key_case: KeyCase::Preserve,
             reservation_ttl_seconds: 3600,
             reservation_max_lifetime_seconds: 24 * 3600,
+            verify_digest_on_read: false,
         }
     }
 }

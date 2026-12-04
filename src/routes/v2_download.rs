@@ -89,15 +89,30 @@ pub async fn download(
         .or_else(|| headers.get(header::RANGE))
         .and_then(|value| value.to_str().ok());
     match range {
-        None => match read_range(storage.as_ref(), &entry_id, 0..size).await {
-            Some(bytes) => (
-                StatusCode::OK,
-                [(header::ACCEPT_RANGES, String::from("bytes"))],
-                bytes,
-            )
-                .into_response(),
-            None => ApiError::not_found().into_response(),
-        },
+        None => {
+            let expected = if state.cache_limits().verify_digest_on_read {
+                storage.entry_digest(&entry_id).await.ok().flatten()
+            } else {
+                None
+            };
+            match read_range(storage.as_ref(), &entry_id, 0..size).await {
+                Some(bytes)
+                    if expected
+                        .as_deref()
+                        .is_some_and(|digest| !super::v1::digest_matches(&bytes, digest)) =>
+                {
+                    tracing::error!(key = %entry_id, "read-time digest mismatch; refusing bytes");
+                    ApiError::Internal.into_response()
+                }
+                Some(bytes) => (
+                    StatusCode::OK,
+                    [(header::ACCEPT_RANGES, String::from("bytes"))],
+                    bytes,
+                )
+                    .into_response(),
+                None => ApiError::not_found().into_response(),
+            }
+        }
         Some(raw) => {
             let Some((start, end)) = parse_range(raw, size) else {
                 return range_not_satisfiable(size);

@@ -82,6 +82,12 @@ pub static SECTIONS: &[Section] = &[
                 comment: "absolute reservation lease cap",
             },
             Field {
+                key: "verify_digest_on_read",
+                default: "false",
+                form: Form::Required,
+                comment: "verify full downloads against the stored digest",
+            },
+            Field {
                 key: "max_chunk_bytes",
                 default: "67108864",
                 form: Form::Required,

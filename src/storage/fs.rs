@@ -1812,6 +1812,27 @@ impl StorageBackend for FsStorage {
         })
     }
 
+    fn entry_digest<'a>(&'a self, key: &'a str) -> BoxFuture<'a, io::Result<Option<String>>> {
+        Box::pin(async move {
+            let _gate = self.gate.read().await;
+            let conn = Arc::clone(&self.conn);
+            let id = self.entry_id_for(key);
+            let namespace = self.scoped_namespace(&self.namespace);
+            blocking(move || {
+                let conn = lock(&conn)?;
+                conn.query_row(
+                    "SELECT digest FROM entries \
+                     WHERE id = ?1 AND complete = 1 AND namespace = ?2",
+                    params![id, namespace],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql)
+            })
+            .await
+        })
+    }
+
     fn lookup_entry<'a>(
         &'a self,
         keys: &'a [String],

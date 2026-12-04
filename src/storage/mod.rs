@@ -307,6 +307,16 @@ pub trait StorageBackend: Send + Sync {
     /// Metadata for every finalized entry, sorted by key.
     fn list<'a>(&'a self) -> BoxFuture<'a, io::Result<Vec<EntryStat>>>;
 
+    /// Stored content digest of a finalized entry (`blake3-256` truncated to
+    /// 16 bytes, lowercase hex), when the backend records one. Used by the
+    /// opt-in read-time verification; `None` leaves the read path unchanged.
+    fn entry_digest<'a>(&'a self, key: &'a str) -> BoxFuture<'a, io::Result<Option<String>>> {
+        Box::pin(async move {
+            let _ = key;
+            Ok(None)
+        })
+    }
+
     /// Ordered exact-then-prefix lookup over finalized entries. The default
     /// implementation filters the full [`Self::list`] in memory; backends with
     /// an indexed metadata store override it so a `find` never loads the whole

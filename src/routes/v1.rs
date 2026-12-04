@@ -574,15 +574,32 @@ pub async fn download(
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok());
     match range {
-        None => match read_range(storage.as_ref(), &cache_id, 0..size).await {
-            Some(bytes) => (
-                StatusCode::OK,
-                [(header::ACCEPT_RANGES, String::from("bytes"))],
-                bytes,
-            )
-                .into_response(),
-            None => ApiError::not_found().into_response(),
-        },
+        None => {
+            // Only a full-body read can be checked against the entry's whole
+            // digest; ranged reads are covered by the offline `verify` scrub.
+            let expected = if state.cache_limits().verify_digest_on_read {
+                storage.entry_digest(&cache_id).await.ok().flatten()
+            } else {
+                None
+            };
+            match read_range(storage.as_ref(), &cache_id, 0..size).await {
+                Some(bytes)
+                    if expected
+                        .as_deref()
+                        .is_some_and(|digest| !digest_matches(&bytes, digest)) =>
+                {
+                    tracing::error!(key = %cache_id, "read-time digest mismatch; refusing bytes");
+                    ApiError::Internal.into_response()
+                }
+                Some(bytes) => (
+                    StatusCode::OK,
+                    [(header::ACCEPT_RANGES, String::from("bytes"))],
+                    bytes,
+                )
+                    .into_response(),
+                None => ApiError::not_found().into_response(),
+            }
+        }
         Some(raw) => {
             let Some((start, end)) = parse_range(raw, size) else {
                 return range_not_satisfiable(size);
@@ -620,6 +637,12 @@ pub(crate) fn duplicate_response(key: &str) -> Response {
         })),
     )
         .into_response()
+}
+
+/// Whether `bytes` still match the digest recorded when the entry was
+/// published. Non-secret comparison, so a plain equality check is enough.
+pub(crate) fn digest_matches(bytes: &[u8], stored: &str) -> bool {
+    crate::storage::digest::hex16(blake3::hash(bytes).as_bytes()) == stored
 }
 
 /// Read a finalized entry's `range` into memory (test/skeleton-scale payloads).

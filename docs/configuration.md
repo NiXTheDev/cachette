@@ -25,6 +25,7 @@ Unknown keys, unknown `CACHETTE__*` variables, wrong types, and values outside t
 | `key_case` | `lower` / `preserve` | `preserve` | Key normalization before exact and prefix matching. |
 | `reservation_ttl` | duration | `3600` | Reservation lease, extended on every accepted chunk; must be greater than `0`. |
 | `reservation_max_lifetime` | duration | `86400` | Absolute cap from first reserve, however many chunks arrive; must be greater than `0`. |
+| `verify_digest_on_read` | bool | `false` | Hash each full-body download and return 500 when the bytes no longer match the stored digest. Ranged reads are checked by the offline `verify` scrub. |
 | `max_chunk_bytes` | integer | `67108864` | Largest v1 upload chunk. Must be at least as large as the client's chunk size. |
 | `drain_grace` | duration | `30` | Graceful-shutdown window: advertise `draining`, refuse new uploads, finish in-flight work. |
 | `tls_cert` / `tls_key` | path | unset | Main-listener TLS pair; both set together or neither. The peer listener always uses the node identity. |
