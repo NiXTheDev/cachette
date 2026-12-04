@@ -127,11 +127,11 @@ impl Drop for DataDirLock {
 pub fn run(command: &Command, config: &Config) -> Result<i32, Box<dyn Error>> {
     match command {
         Command::Identity { action } => identity(action.as_ref(), config),
-        Command::Verify { storage } => block_on(verify(config, storage.as_deref())),
+        Command::Verify { storage, json } => block_on(verify(config, storage.as_deref(), *json)),
         Command::Cache { action, storage } => block_on(cache(action, config, storage.as_deref())),
-        Command::Gc { storage } => block_on(gc(config, storage.as_deref())),
-        Command::Doctor { action } => match action {
-            None => block_on(doctor(config)),
+        Command::Gc { storage, json } => block_on(gc(config, storage.as_deref(), *json)),
+        Command::Doctor { action, json } => match action {
+            None => block_on(doctor(config, *json)),
             Some(DoctorCommand::Migrate {
                 file,
                 let_me_edit,
@@ -283,16 +283,39 @@ fn acquire(dir: &Path) -> Result<DataDirLock, i32> {
 
 /// `cachette verify` — recompute every published entry's digest (plan task 50)
 /// and report the ones that no longer match. Non-zero exit on any finding.
-async fn verify(config: &Config, storage_name: Option<&str>) -> Result<i32, Box<dyn Error>> {
+async fn verify(
+    config: &Config,
+    storage_name: Option<&str>,
+    json: bool,
+) -> Result<i32, Box<dyn Error>> {
     // Read-only: WAL readers can inspect the live index while the server runs.
     let storage = open_named_storage(config, storage_name, true)?;
     let reports = storage.verify_all()?;
-    let mut bad = 0usize;
+    let bad = reports.iter().filter(|report| !report.is_ok()).count();
+    if json {
+        let entries: Vec<VerifyEntryJson<'_>> = reports
+            .iter()
+            .map(|report| VerifyEntryJson {
+                key: &report.key,
+                size: report.size,
+                health: health_label(&report.health),
+                ok: report.is_ok(),
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&VerifyJson {
+                total: reports.len(),
+                bad,
+                entries,
+            })?
+        );
+        return Ok(if bad == 0 { 0 } else { FAILED });
+    }
     for report in &reports {
         if report.is_ok() {
             continue;
         }
-        bad += 1;
         println!(
             "{}: {} (size={})",
             report.key,
@@ -307,6 +330,22 @@ async fn verify(config: &Config, storage_name: Option<&str>) -> Result<i32, Box<
         bad
     );
     Ok(if bad == 0 { 0 } else { FAILED })
+}
+
+/// Serializable shape of `verify --json`.
+#[derive(serde::Serialize)]
+struct VerifyJson<'a> {
+    total: usize,
+    bad: usize,
+    entries: Vec<VerifyEntryJson<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct VerifyEntryJson<'a> {
+    key: &'a str,
+    size: u64,
+    health: String,
+    ok: bool,
 }
 
 /// Human label for an [`EntryHealth`] verdict.
@@ -427,7 +466,11 @@ struct EntryJson<'a> {
 
 /// `cachette gc` — one reservation-reaper + orphan-sweep pass (plan task 34's
 /// [`Reaper`]) then exit.
-async fn gc(config: &Config, storage_name: Option<&str>) -> Result<i32, Box<dyn Error>> {
+async fn gc(
+    config: &Config,
+    storage_name: Option<&str>,
+    json: bool,
+) -> Result<i32, Box<dyn Error>> {
     let _lock = match acquire(&config.state_dir()) {
         Ok(lock) => lock,
         Err(code) => return Ok(code),
@@ -435,106 +478,174 @@ async fn gc(config: &Config, storage_name: Option<&str>) -> Result<i32, Box<dyn 
     let storage = open_named_storage(config, storage_name, false)?;
     let reaper = Reaper::new(Duration::from_secs(config.cache.reservation_ttl_seconds));
     let report = reaper.sweep_once(&storage).await?;
-    println!("reservations_reaped: {}", report.reservations_reaped);
-    println!("orphan_blobs_swept: {}", report.orphan_blobs_swept);
-    println!("chunk_locks_swept: {}", report.chunk_locks_swept);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&GcJson {
+                reservations_reaped: report.reservations_reaped,
+                orphan_blobs_swept: report.orphan_blobs_swept,
+                orphan_chunks_swept: report.orphan_chunks_swept,
+                chunk_temps_swept: report.chunk_temps_swept,
+                zero_ref_chunk_rows_purged: report.zero_ref_chunk_rows_purged,
+                chunk_locks_swept: report.chunk_locks_swept,
+                blob_locks_swept: report.blob_locks_swept,
+            })?
+        );
+    } else {
+        println!("reservations_reaped: {}", report.reservations_reaped);
+        println!("orphan_blobs_swept: {}", report.orphan_blobs_swept);
+        println!("chunk_locks_swept: {}", report.chunk_locks_swept);
+    }
     Ok(0)
+}
+
+/// Serializable shape of `gc --json`.
+#[derive(serde::Serialize)]
+struct GcJson {
+    reservations_reaped: u64,
+    orphan_blobs_swept: u64,
+    orphan_chunks_swept: u64,
+    chunk_temps_swept: u64,
+    zero_ref_chunk_rows_purged: u64,
+    chunk_locks_swept: u64,
+    blob_locks_swept: u64,
 }
 
 /// `cachette doctor` — read-only health check of config, storage, SQLite,
 /// identity, seeds, and disk headroom (plan task 46). Non-zero exit if any
 /// check fails; the config itself was already parsed + validated by
 /// [`crate::config::load`] before this runs.
-async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
+async fn doctor(config: &Config, json: bool) -> Result<i32, Box<dyn Error>> {
+    let mut checks: Vec<DoctorCheck> = Vec::new();
     let mut failures = 0usize;
+    let mut add = |name: String, status: &'static str, detail: String| {
+        if status == "fail" {
+            failures += 1;
+        }
+        checks.push(DoctorCheck {
+            name,
+            status,
+            detail,
+        });
+    };
+
     let path = &config.storage.fs.path;
-    println!("config: ok");
+    add(String::from("config"), "ok", String::from("ok"));
 
     // Probe the control directory and every payload root without creating or
     // writing anything: doctor is safe to run against a live server's tree.
     // A missing directory is the normal pre-first-boot state, not a failure.
     let state_dir = config.state_dir();
     match probe_path(&state_dir) {
-        Ok(()) => println!("data dir: writable ({})", state_dir.display()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            println!("data dir: not created yet ({})", state_dir.display());
-        }
-        Err(err) => {
-            failures += 1;
-            println!("data dir: NOT writable ({}): {err}", state_dir.display());
-        }
+        Ok(()) => add(
+            String::from("data dir"),
+            "ok",
+            format!("writable ({})", state_dir.display()),
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => add(
+            String::from("data dir"),
+            "info",
+            format!("not created yet ({})", state_dir.display()),
+        ),
+        Err(err) => add(
+            String::from("data dir"),
+            "fail",
+            format!("NOT writable ({}): {err}", state_dir.display()),
+        ),
     }
     for instance in &config.storage.instances {
+        let name = format!("payload root {}", instance.name);
         match probe_path(&instance.path) {
-            Ok(()) => println!(
-                "payload root {}: writable ({})",
-                instance.name,
-                instance.path.display()
+            Ok(()) => add(
+                name,
+                "ok",
+                format!("writable ({})", instance.path.display()),
             ),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => println!(
-                "payload root {}: not created yet ({})",
-                instance.name,
-                instance.path.display()
+            Err(err) if err.kind() == io::ErrorKind::NotFound => add(
+                name,
+                "info",
+                format!("not created yet ({})", instance.path.display()),
             ),
-            Err(err) => {
-                failures += 1;
-                println!(
-                    "payload root {}: NOT writable ({}): {err}",
-                    instance.name,
-                    instance.path.display()
-                );
-            }
+            Err(err) => add(
+                name,
+                "fail",
+                format!("NOT writable ({}): {err}", instance.path.display()),
+            ),
         }
     }
 
     // SQLite: `PRAGMA integrity_check` + accounted bytes (read-only queries).
     let db = config.data_path.clone();
     match sqlite_report(&db) {
-        Ok((true, used, true)) => println!("sqlite: ok ({} bytes accounted)", used),
-        Ok((_, _, false)) => println!("sqlite: not initialized (created on first boot)"),
-        Ok((false, _, true)) => {
-            failures += 1;
-            println!("sqlite: integrity_check FAILED");
-        }
-        Err(err) => {
-            failures += 1;
-            println!("sqlite: unreadable: {err}");
-        }
+        Ok((true, used, true)) => add(
+            String::from("sqlite"),
+            "ok",
+            format!("ok ({used} bytes accounted)"),
+        ),
+        Ok((_, _, false)) => add(
+            String::from("sqlite"),
+            "info",
+            String::from("not initialized (created on first boot)"),
+        ),
+        Ok((false, _, true)) => add(
+            String::from("sqlite"),
+            "fail",
+            String::from("integrity_check FAILED"),
+        ),
+        Err(err) => add(String::from("sqlite"), "fail", format!("unreadable: {err}")),
     }
 
     // Identity: read only. A pair is generated on first boot, so its absence
     // is normal and never a failure; a partial or inconsistent pair is.
     match Identity::load_existing(&config.cert_path()) {
-        Ok(Some(identity)) => println!(
-            "identity: ok (fingerprint {}, {})",
-            identity.fingerprint(),
-            identity.cert_path().display()
+        Ok(Some(identity)) => add(
+            String::from("identity"),
+            "ok",
+            format!(
+                "ok (fingerprint {}, {})",
+                identity.fingerprint(),
+                identity.cert_path().display()
+            ),
         ),
-        Ok(None) => println!(
-            "identity: not generated yet (created on first boot) ({})",
-            config.cert_path().display()
+        Ok(None) => add(
+            String::from("identity"),
+            "info",
+            format!(
+                "not generated yet (created on first boot) ({})",
+                config.cert_path().display()
+            ),
         ),
-        Err(err) => {
-            failures += 1;
-            println!("identity: FAILED: {err}");
-        }
+        Err(err) => add(String::from("identity"), "fail", format!("FAILED: {err}")),
     }
 
     // Seed reachability (only meaningful in cluster mode).
     if config.cluster.enabled {
         if config.cluster.seeds.is_empty() {
-            println!("seeds: none configured");
+            add(
+                String::from("seeds"),
+                "info",
+                String::from("none configured"),
+            );
         }
         for seed in &config.cluster.seeds {
-            if !seed_reachable(seed).await {
-                failures += 1;
-                println!("seed {seed}: unreachable");
+            let status = if seed_reachable(seed).await {
+                "ok"
             } else {
-                println!("seed {seed}: reachable");
-            }
+                "fail"
+            };
+            let detail = if status == "ok" {
+                "reachable"
+            } else {
+                "unreachable"
+            };
+            add(format!("seed {seed}"), status, String::from(detail));
         }
     } else {
-        println!("seeds: skipped (cluster disabled)");
+        add(
+            String::from("seeds"),
+            "info",
+            String::from("skipped (cluster disabled)"),
+        );
     }
 
     // Disk free vs the configured floor. Sitting below `min_free` is a normal
@@ -551,39 +662,53 @@ async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
         Ok(capacity) => {
             let avail = fs2::available_space(path).unwrap_or(0);
             if avail < CRITICAL_FREE {
-                failures += 1;
-                println!(
-                    "disk: CRITICALLY LOW ({avail} free, floor {}, < 64MiB headroom)",
-                    capacity.min_free
+                add(
+                    String::from("disk"),
+                    "fail",
+                    format!(
+                        "CRITICALLY LOW ({avail} free, floor {}, < 64MiB headroom)",
+                        capacity.min_free
+                    ),
                 );
             } else if avail < capacity.min_free {
-                println!(
-                    "disk: below eviction floor ({avail} free, floor {}) - eviction will run",
-                    capacity.min_free
+                add(
+                    String::from("disk"),
+                    "warn",
+                    format!(
+                        "below eviction floor ({avail} free, floor {}) - eviction will run",
+                        capacity.min_free
+                    ),
                 );
             } else {
-                println!(
-                    "disk: ok ({avail} free, floor {}, quota {})",
-                    capacity.min_free,
-                    if config.cache.max_size == 0 {
-                        String::from("unlimited")
-                    } else {
-                        config.cache.max_size.to_string()
-                    }
+                add(
+                    String::from("disk"),
+                    "ok",
+                    format!(
+                        "ok ({avail} free, floor {}, quota {})",
+                        capacity.min_free,
+                        if config.cache.max_size == 0 {
+                            String::from("unlimited")
+                        } else {
+                            config.cache.max_size.to_string()
+                        }
+                    ),
                 );
             }
         }
-        Err(err) => {
-            failures += 1;
-            println!("disk: cannot stat {}: {err}", path.display());
-        }
+        Err(err) => add(
+            String::from("disk"),
+            "fail",
+            format!("cannot stat {}: {err}", path.display()),
+        ),
     }
 
     for instance in &config.storage.instances {
+        let name = format!("instance {}", instance.name);
         if !config.data_path.exists() {
-            println!(
-                "instance {}: not initialized (created on first boot)",
-                instance.name
+            add(
+                name,
+                "info",
+                String::from("not initialized (created on first boot)"),
             );
             continue;
         }
@@ -591,23 +716,50 @@ async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
             Ok(storage) => {
                 let used = storage.instance_used_bytes().await.unwrap_or(0);
                 let (logical, unique, saved) = storage.dedup_stats();
-                println!(
-                    "instance {}: {} used, CDC {} logical / {} unique / {} saved",
-                    instance.name,
-                    human_bytes(used),
-                    human_bytes(logical),
-                    human_bytes(unique),
-                    human_bytes(saved)
+                add(
+                    name,
+                    "ok",
+                    format!(
+                        "{} used, CDC {} logical / {} unique / {} saved",
+                        human_bytes(used),
+                        human_bytes(logical),
+                        human_bytes(unique),
+                        human_bytes(saved)
+                    ),
                 );
             }
-            Err(err) => {
-                failures += 1;
-                println!("instance {}: cannot open index: {err}", instance.name);
-            }
+            Err(err) => add(name, "fail", format!("cannot open index: {err}")),
         }
     }
 
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&DoctorJson {
+                ok: failures == 0,
+                checks,
+            })?
+        );
+    } else {
+        for check in checks {
+            println!("{}: {}", check.name, check.detail);
+        }
+    }
     Ok(if failures == 0 { 0 } else { FAILED })
+}
+
+/// One row of `doctor --json`; `status` is `ok`, `info`, `warn` or `fail`.
+#[derive(serde::Serialize)]
+struct DoctorCheck {
+    name: String,
+    status: &'static str,
+    detail: String,
+}
+
+#[derive(serde::Serialize)]
+struct DoctorJson {
+    ok: bool,
+    checks: Vec<DoctorCheck>,
 }
 
 /// Read-only stand-in for the old write-a-probe check: confirm `dir` exists,

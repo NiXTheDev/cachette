@@ -331,7 +331,9 @@ mixed cluster drains instead of risking cross-tenant writes.
 the control directory and each payload root, reports an identity that has not
 been generated yet without creating one, and opens the SQLite index read-only.
 `--print-config` lists every instance, its floor and its route rules, with
-secrets masked. Offline commands (`gc`, `verify`, `cache`)
+secrets masked. `doctor`, `verify` and `gc` accept `--json` and emit one JSON
+document (with named checks and `ok`/`info`/`warn`/`fail` statuses for doctor);
+exit codes are unchanged. Offline commands (`gc`, `verify`, `cache`)
 take `--storage <name>`, default to `default`, and acquire that instance's
 lock. SIGHUP reloads routes and quotas; instances and forge auth blocks need a
 restart.

@@ -67,6 +67,9 @@ pub enum Command {
         /// Storage instance to operate on (default: `default`).
         #[arg(long, value_name = "name")]
         storage: Option<String>,
+        /// Emit one JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect or prune cached entries (offline; takes the data-dir lock).
     Cache {
@@ -82,12 +85,18 @@ pub enum Command {
         /// Storage instance to operate on (default: `default`).
         #[arg(long, value_name = "name")]
         storage: Option<String>,
+        /// Emit one JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
     },
     /// Check config, data dir, SQLite, identity, seeds, and disk headroom, or
     /// migrate a v1.2 config/data layout to v1.3.
     Doctor {
         #[command(subcommand)]
         action: Option<DoctorCommand>,
+        /// Emit one JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
     },
     /// Offline control-plane state migration and restore.
     State {
@@ -392,15 +401,24 @@ mod tests {
     fn ops_subcommands_parse() {
         assert_eq!(
             Cli::try_parse_from(["cachette", "verify"]).unwrap().command,
-            Some(Command::Verify { storage: None })
+            Some(Command::Verify {
+                storage: None,
+                json: false
+            })
         );
         assert_eq!(
             Cli::try_parse_from(["cachette", "gc"]).unwrap().command,
-            Some(Command::Gc { storage: None })
+            Some(Command::Gc {
+                storage: None,
+                json: false
+            })
         );
         assert_eq!(
             Cli::try_parse_from(["cachette", "doctor"]).unwrap().command,
-            Some(Command::Doctor { action: None })
+            Some(Command::Doctor {
+                action: None,
+                json: false
+            })
         );
         assert_eq!(
             Cli::try_parse_from(["cachette", "cache", "list", "--json"])

@@ -118,6 +118,14 @@ fn run_cli(config: &Path, args: &[&str]) -> (i32, String) {
     (output.status.code().unwrap_or(-1), combined)
 }
 
+/// Parse the first JSON document in a combined stdout+stderr capture.
+fn json_output(out: &str) -> serde_json::Value {
+    let start = out
+        .find('{')
+        .unwrap_or_else(|| panic!("no JSON document in output: {out}"));
+    serde_json::from_str(&out[start..]).unwrap_or_else(|err| panic!("bad JSON: {err}\n{out}"))
+}
+
 /// A free loopback port (bind, read, drop — a tiny race that CI tolerates).
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
@@ -185,6 +193,13 @@ fn verify_exits_zero_then_names_a_corrupted_entry() {
     assert_eq!(code, 0, "intact entry verifies: {out}");
     assert!(out.contains("0 need attention"), "{out}");
 
+    let (code, out) = run_cli(&config, &["verify", "--json"]);
+    assert_eq!(code, 0, "verify --json intact: {out}");
+    let report = json_output(&out);
+    assert_eq!(report["total"], 1, "{out}");
+    assert_eq!(report["bad"], 0, "{out}");
+    assert_eq!(report["entries"][0]["ok"], true, "{out}");
+
     // Flip one byte in the only blob: same size, different content.
     let blob = sole_blob(&data);
     let mut bytes = std::fs::read(&blob).expect("read blob");
@@ -195,6 +210,19 @@ fn verify_exits_zero_then_names_a_corrupted_entry() {
     assert_eq!(code, 1, "corrupt entry fails verify: {out}");
     assert!(out.contains("artifact-key"), "names the entry: {out}");
     assert!(out.contains("digest-mismatch"), "{out}");
+
+    let (code, out) = run_cli(&config, &["verify", "--json"]);
+    assert_eq!(code, 1, "verify --json corrupt: {out}");
+    let report = json_output(&out);
+    assert_eq!(report["bad"], 1, "{out}");
+    assert_eq!(report["entries"][0]["ok"], false, "{out}");
+    assert!(
+        report["entries"][0]["health"]
+            .as_str()
+            .expect("health string")
+            .contains("digest-mismatch"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -278,6 +306,41 @@ fn gc_sweeps_an_old_orphan_blob() {
 }
 
 #[test]
+fn gc_json_reports_the_full_reap_report() {
+    let dir = TestDir::new("gc-json");
+    let data = data_dir(dir.path());
+    block_on(async {
+        let _ = FsStorage::open_cdc_with_db(&data, data.join("cachette.db"), None)
+            .expect("open storage");
+    });
+    let orphan = data.join("blobs").join(format!("{}.blob", "b".repeat(64)));
+    std::fs::write(&orphan, b"orphan").expect("plant orphan");
+    let old = SystemTime::now() - Duration::from_secs(7200);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&orphan)
+        .expect("open orphan")
+        .set_modified(old)
+        .expect("age orphan");
+
+    let config = write_config(dir.path(), "127.0.0.1:0", false);
+    let (code, out) = run_cli(&config, &["gc", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let report = json_output(&out);
+    assert_eq!(report["orphan_blobs_swept"], 1, "{out}");
+    for field in [
+        "reservations_reaped",
+        "orphan_chunks_swept",
+        "chunk_temps_swept",
+        "zero_ref_chunk_rows_purged",
+        "chunk_locks_swept",
+        "blob_locks_swept",
+    ] {
+        assert!(report.get(field).is_some(), "{field} missing: {out}");
+    }
+}
+
+#[test]
 fn doctor_is_read_only_and_nonzero_on_bad_config() {
     let dir = TestDir::new("doctor");
     let data = data_dir(dir.path());
@@ -292,6 +355,25 @@ fn doctor_is_read_only_and_nonzero_on_bad_config() {
     assert!(out.contains("data dir: writable"), "{out}");
     assert!(out.contains("sqlite: ok"), "{out}");
     assert!(out.contains("identity: not generated yet"), "{out}");
+
+    let (code, out) = run_cli(&config, &["doctor", "--json"]);
+    assert_eq!(code, 0, "doctor --json: {out}");
+    let report = json_output(&out);
+    assert_eq!(report["ok"], true, "{out}");
+    let checks = report["checks"].as_array().expect("checks array");
+    let identity = checks
+        .iter()
+        .find(|check| check["name"] == "identity")
+        .expect("identity check");
+    assert_eq!(identity["status"], "info", "{out}");
+    assert!(
+        identity["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("not generated yet"),
+        "{out}"
+    );
+
     let identity_dir = data.join("identity");
     let identity_files_exist =
         || identity_dir.join("key.pem").is_file() || identity_dir.join("cert.pem").is_file();
@@ -317,6 +399,17 @@ fn doctor_is_read_only_and_nonzero_on_bad_config() {
     let (code, out) = run_cli(&config, &["doctor"]);
     assert_eq!(code, 0, "doctor with identity: {out}");
     assert!(out.contains("identity: ok (fingerprint"), "{out}");
+
+    let (code, out) = run_cli(&config, &["doctor", "--json"]);
+    assert_eq!(code, 0, "doctor --json with identity: {out}");
+    let report = json_output(&out);
+    let identity = report["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|check| check["name"] == "identity")
+        .expect("identity check");
+    assert_eq!(identity["status"], "ok", "{out}");
 
     // A bad config never reaches the doctor body: `config::load` fails first.
     let bad = TestDir::new("doctor-bad");
