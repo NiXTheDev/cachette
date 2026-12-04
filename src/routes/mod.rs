@@ -213,10 +213,21 @@ async fn record_metrics(
         metrics: state.metrics.clone(),
         direction: Direction::In,
     });
+    let started = std::time::Instant::now();
     let response = next.run(request).await;
-    state
-        .metrics
-        .record_request(&path, response.status().as_u16());
+    let code = response.status().as_u16();
+    state.metrics.record_request(&path, code);
+    state.metrics.observe_request_latency(started.elapsed());
+    match code {
+        401 => state
+            .metrics
+            .inc_auth_failure(crate::metrics::AuthFailure::Unauthorized),
+        403 => state
+            .metrics
+            .inc_auth_failure(crate::metrics::AuthFailure::Forbidden),
+        500..=599 => state.metrics.inc_backend_error(),
+        _ => {}
+    }
     let (parts, outgoing) = response.into_parts();
     let counted = axum::body::Body::new(CountingBody {
         inner: outgoing,

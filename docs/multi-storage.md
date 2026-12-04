@@ -330,6 +330,11 @@ mixed cluster drains instead of risking cross-tenant writes.
 `cachette doctor` is read-only and safe to run against a live server: it probes
 the control directory and each payload root, reports an identity that has not
 been generated yet without creating one, and opens the SQLite index read-only.
+`GET /metrics` exposes `cachette_request_duration_seconds` (buckets from 5ms
+to 30s), `cachette_auth_failures_total{reason}` for 401/403 responses,
+`cachette_backend_errors_total` for 5xx responses, `cachette_build_info`, and
+`cachette_instance_used_bytes{instance}` alongside the existing request, byte,
+eviction, reservation and cluster gauges.
 `--print-config` lists every instance, its floor and its route rules, with
 secrets masked. `doctor`, `verify` and `gc` accept `--json` and emit one JSON
 document (with named checks and `ok`/`info`/`warn`/`fail` statuses for doctor);

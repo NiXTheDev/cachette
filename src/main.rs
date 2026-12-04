@@ -472,7 +472,10 @@ async fn serve(config: Config, cli: Cli) -> Result<(), Box<dyn Error>> {
             let mut all_ok = true;
             for (eviction_storage, eviction_min_free, instance_name, root) in &eviction_targets {
                 let used = match eviction_storage.instance_used_bytes().await {
-                    Ok(used) => used,
+                    Ok(used) => {
+                        eviction_metrics.set_instance_used(instance_name, used);
+                        used
+                    }
                     Err(err) => {
                         eviction_storage_ok.store(false, std::sync::atomic::Ordering::Relaxed);
                         tracing::warn!(error = %err, "periodic eviction: usage accounting failed");

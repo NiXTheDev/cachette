@@ -10,7 +10,10 @@
 //! atomics indexed by [`Metrics::record_request`], which keeps the label set
 //! bounded (memory-light requirement) while still reporting `route` + `code`.
 
+use std::collections::BTreeMap;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Route label cardinality for `requests_total`. Kept small so the counter
 /// matrix stays cheap (routes are bucketed by API group, not full path).
@@ -72,6 +75,41 @@ const PEER_LATENCY_LABELS: &[&str] = &[
 /// Upper bounds (hops) of the `cachette_relay_hops` histogram (plan task 49).
 const RELAY_HOP_LABELS: &[&str] = &["0", "1", "2", "3", "4"];
 
+/// Upper bounds (seconds) of the `cachette_request_duration_seconds`
+/// histogram. Labels are fixed strings so rendering never float-formats.
+const REQUEST_DURATION_BOUNDS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+const REQUEST_DURATION_LABELS: &[&str] = &[
+    "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30",
+];
+
+/// Response-derived auth failure reasons. 401 and 403 are the two status
+/// codes the route layer uses when credential checks fail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthFailure {
+    Unauthorized,
+    Forbidden,
+}
+
+impl AuthFailure {
+    const ALL: [AuthFailure; 2] = [AuthFailure::Unauthorized, AuthFailure::Forbidden];
+
+    const fn index(self) -> usize {
+        match self {
+            AuthFailure::Unauthorized => 0,
+            AuthFailure::Forbidden => 1,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            AuthFailure::Unauthorized => "unauthorized",
+            AuthFailure::Forbidden => "forbidden",
+        }
+    }
+}
+
 /// The hand-counted counters. Cheap: the request matrix is a fixed array of
 /// atomics, the histograms are fixed arrays of atomics, and the scalars are
 /// plain atomics. Zero background work, no per-request heap allocation.
@@ -117,6 +155,18 @@ pub struct Metrics {
     relay_hops_sum: AtomicU64,
     /// Number of observed relay placements.
     relay_hops_count: AtomicU64,
+    /// `request_duration_seconds` histogram buckets + over+inf slot.
+    request_duration_buckets: [AtomicU64; REQUEST_DURATION_BOUNDS.len() + 1],
+    /// Sum of observed request durations, in microseconds.
+    request_duration_micros: AtomicU64,
+    /// Number of observed requests.
+    request_duration_count: AtomicU64,
+    /// `auth_failures_total{reason}` — indexed by [`AuthFailure::index`].
+    auth_failures: [AtomicU64; 2],
+    /// 5xx responses, a response-side proxy for failed backend/storage work.
+    backend_errors: AtomicU64,
+    /// Per-instance accounted bytes, refreshed by the eviction loop.
+    instance_used: RwLock<BTreeMap<String, u64>>,
 }
 
 impl Default for Metrics {
@@ -152,6 +202,12 @@ impl Metrics {
             relay_hop_buckets: std::array::from_fn(zero),
             relay_hops_sum: AtomicU64::new(0),
             relay_hops_count: AtomicU64::new(0),
+            request_duration_buckets: std::array::from_fn(zero),
+            request_duration_micros: AtomicU64::new(0),
+            request_duration_count: AtomicU64::new(0),
+            auth_failures: std::array::from_fn(zero),
+            backend_errors: AtomicU64::new(0),
+            instance_used: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -299,6 +355,39 @@ impl Metrics {
             .position(|bound| hops <= bound.parse::<u64>().expect("numeric hop bound"))
             .unwrap_or(RELAY_HOP_LABELS.len());
         self.relay_hop_buckets[slot].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Observe one request's wall-clock time into `request_duration_seconds`.
+    pub fn observe_request_latency(&self, elapsed: Duration) {
+        let seconds = elapsed.as_secs_f64();
+        let micros = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.request_duration_micros
+            .fetch_add(micros, Ordering::Relaxed);
+        self.request_duration_count.fetch_add(1, Ordering::Relaxed);
+        let slot = REQUEST_DURATION_BOUNDS
+            .iter()
+            .position(|bound| seconds <= *bound)
+            .unwrap_or(REQUEST_DURATION_BOUNDS.len());
+        self.request_duration_buckets[slot].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one credential failure by response status (`401`/`403`).
+    pub fn inc_auth_failure(&self, reason: AuthFailure) {
+        self.auth_failures[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one server-side failure (a 5xx response, usually a failed
+    /// storage/backend operation surfaced through `ApiError::Internal`).
+    pub fn inc_backend_error(&self) {
+        self.backend_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Set the accounted bytes of one named storage instance. The keys are
+    /// finite (configured instances), so the gauge set stays bounded.
+    pub fn set_instance_used(&self, name: &str, bytes: u64) {
+        if let Ok(mut used) = self.instance_used.write() {
+            used.insert(name.to_owned(), bytes);
+        }
     }
 
     /// Render the Prometheus text exposition format for `GET /metrics`.
@@ -457,6 +546,75 @@ impl Metrics {
             out.push_str(&format!("cachette_relay_hops_count {hop_count}\n"));
         }
 
+        // Request-duration histogram; only emitted once observed.
+        let req_count = self.request_duration_count.load(Ordering::Relaxed);
+        if req_count > 0 {
+            out.push_str(
+                "# HELP cachette_request_duration_seconds Wall-clock time of HTTP requests.\n",
+            );
+            out.push_str("# TYPE cachette_request_duration_seconds histogram\n");
+            let mut cumulative = 0u64;
+            for (index, label) in REQUEST_DURATION_LABELS.iter().enumerate() {
+                cumulative += self.request_duration_buckets[index].load(Ordering::Relaxed);
+                out.push_str(&format!(
+                    "cachette_request_duration_seconds_bucket{{le=\"{label}\"}} {cumulative}\n"
+                ));
+            }
+            out.push_str(&format!(
+                "cachette_request_duration_seconds_bucket{{le=\"+Inf\"}} {req_count}\n"
+            ));
+            let micros = self.request_duration_micros.load(Ordering::Relaxed);
+            out.push_str(&format!(
+                "cachette_request_duration_seconds_sum {}.{:06}\n",
+                micros / 1_000_000,
+                micros % 1_000_000
+            ));
+            out.push_str(&format!(
+                "cachette_request_duration_seconds_count {req_count}\n"
+            ));
+        }
+
+        out.push_str(
+            "# HELP cachette_auth_failures_total Credential failures by response status.\n",
+        );
+        out.push_str("# TYPE cachette_auth_failures_total counter\n");
+        for reason in AuthFailure::ALL {
+            let v = self.auth_failures[reason.index()].load(Ordering::Relaxed);
+            if v > 0 {
+                out.push_str(&format!(
+                    "cachette_auth_failures_total{{reason=\"{}\"}} {v}\n",
+                    reason.as_str()
+                ));
+            }
+        }
+
+        let backend_errors = self.backend_errors.load(Ordering::Relaxed);
+        out.push_str("# HELP cachette_backend_errors_total Requests that failed with 5xx.\n");
+        out.push_str("# TYPE cachette_backend_errors_total counter\n");
+        out.push_str(&format!("cachette_backend_errors_total {backend_errors}\n"));
+
+        // Build info: static labels, one gauge.
+        out.push_str("# HELP cachette_build_info Build and version information.\n");
+        out.push_str("# TYPE cachette_build_info gauge\n");
+        out.push_str(&format!(
+            "cachette_build_info{{version=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION")
+        ));
+
+        if let Ok(used) = self.instance_used.read()
+            && !used.is_empty()
+        {
+            out.push_str(
+                "# HELP cachette_instance_used_bytes Accounted bytes per storage instance.\n",
+            );
+            out.push_str("# TYPE cachette_instance_used_bytes gauge\n");
+            for (name, bytes) in used.iter() {
+                out.push_str(&format!(
+                    "cachette_instance_used_bytes{{instance=\"{name}\"}} {bytes}\n"
+                ));
+            }
+        }
+
         out
     }
 }
@@ -482,6 +640,26 @@ mod tests {
         m.record_request("/weird", 418); // teapot not in CODES
         let text = m.render_prometheus();
         assert!(text.contains(r#"cachette_requests_total{route="other",code="other"} 1"#));
+    }
+
+    #[test]
+    fn request_latency_auth_and_backend_dimensions_render() {
+        let m = Metrics::new();
+        m.observe_request_latency(Duration::from_millis(25));
+        m.observe_request_latency(Duration::from_secs(45));
+        m.inc_auth_failure(AuthFailure::Unauthorized);
+        m.inc_auth_failure(AuthFailure::Forbidden);
+        m.inc_backend_error();
+        m.set_instance_used("default", 4096);
+        let text = m.render_prometheus();
+        assert!(text.contains("cachette_request_duration_seconds_bucket{le=\"0.025\"} 1"));
+        assert!(text.contains("cachette_request_duration_seconds_bucket{le=\"+Inf\"} 2"));
+        assert!(text.contains("cachette_request_duration_seconds_count 2"));
+        assert!(text.contains(r#"cachette_auth_failures_total{reason="unauthorized"} 1"#));
+        assert!(text.contains(r#"cachette_auth_failures_total{reason="forbidden"} 1"#));
+        assert!(text.contains("cachette_backend_errors_total 1"));
+        assert!(text.contains("cachette_build_info{version="));
+        assert!(text.contains(r#"cachette_instance_used_bytes{instance="default"} 4096"#));
     }
 
     #[test]
