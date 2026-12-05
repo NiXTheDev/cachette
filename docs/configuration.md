@@ -62,11 +62,11 @@ accepted as aliases.
 | `storage.fs.path` | path | `"/var/lib/cachette"` | Legacy local root; also the default control-DB directory. |
 | `storage.fs.min_free` | fraction / percent / bytesize | `0.2` | Free-space reserve shared by all instances. Accepts `0.2`, `"20%"`, or `"2GiB"` (1024-based). |
 | `storage.routes` | map namespace -> instance name | `{}` | Exact match, longest glob, `"*"`, then `default`. Reloadable on SIGHUP. |
-| `[[storage.instances]]` | array of tables | one `default` instance | Named roots; `name` and `type` (`fs`, `s3`, `webdav`, `copyparty`, `azure`, `ftp`, `sftp`) required in practice. |
+| `[[storage.instances]]` | array of tables | one `default` instance | Named roots; `name` and `type` (`fs`, `s3`, `webdav`, `copyparty`, `azure`, `ftp`, `sftp`) required in practice. `compression` is `none` (default), `zstd` or `gzip` for local `fs` whole blobs. |
 | `[[quota]]` | array of tables | unset | `scope` (`namespace` / `instance`), `target` (exact name or glob), `limit` (bytesize). Reloadable on SIGHUP. |
 | `[storage.cdc]` | table | disabled | `enabled`, `avg_chunk_bytes`, `backfill`, `backfill_delay_ms`. Per-instance `cdc` / `avg_chunk_bytes` override the global values. |
 
-One server owns one SQLite control database; instances are isolated by derived ids and accounting keys. Capabilities drive validation: CDC is refused on backends that cannot hold chunk manifests. Remote backends store whole blobs with a sparse local read-through cache. `https` endpoints require `ca_pem`; SFTP can pin its host key with `known_hosts_file`. See [multi-storage.md](multi-storage.md).
+One server owns one SQLite control database; instances are isolated by derived ids and accounting keys. Capabilities drive validation: CDC is refused on backends that cannot hold chunk manifests, and compression is refused on remote backends (their sparse cache holds plaintext ranges). Compressed whole blobs are stored as `.blob.zst`/`.blob.gz` and inflated once into a local plaintext cache, so ranged reads still slice the right bytes; CDC chunked entries are never compressed. Remote backends store whole blobs with a sparse local read-through cache. `https` endpoints require `ca_pem`; SFTP can pin its host key with `known_hosts_file`. See [multi-storage.md](multi-storage.md).
 
 ### `[cluster]`
 
@@ -129,7 +129,7 @@ export CACHETTE__LOG__LEVEL="info"
 - `server.tls_cert` and `server.tls_key` are set together or not at all.
 - `storage.fs.path` must not be empty; `cluster.cert_path` must not equal the storage root.
 - Duplicate instance names, unknown route targets and malformed quota rules are rejected with the offending name.
-- CDC requires a positive `avg_chunk_bytes`; `backfill_delay_ms`, `reservation_ttl` and `reservation_max_lifetime` must be greater than zero.
+- CDC requires a positive `avg_chunk_bytes`; `backfill_delay_ms`, `reservation_ttl` and `reservation_max_lifetime` must be greater than zero. `compression` must be `none`/`zstd`/`gzip`, and non-`none` is refused on remote instance types.
 
 ## Inspecting the resolved configuration
 

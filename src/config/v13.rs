@@ -70,6 +70,9 @@ pub struct StorageInstanceConfig {
     /// `[storage.cdc] enabled`; `avg_chunk_bytes` overrides the global target.
     pub cdc: Option<bool>,
     pub avg_chunk_bytes: Option<u64>,
+    /// Payload compression for `whole` entries: `none` (default), `zstd` or
+    /// `gzip`. CDC chunked entries are never compressed.
+    pub compression: Option<String>,
 }
 
 impl Default for StorageInstanceConfig {
@@ -97,6 +100,7 @@ impl Default for StorageInstanceConfig {
             known_hosts_file: None,
             cdc: None,
             avg_chunk_bytes: None,
+            compression: None,
         }
     }
 }

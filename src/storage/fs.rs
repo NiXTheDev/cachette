@@ -128,6 +128,7 @@ const SCHEMA: &str = "
         created_at              INTEGER NOT NULL,
         accessed_at             INTEGER NOT NULL,
         hits                    INTEGER NOT NULL DEFAULT 0,
+        compression             TEXT NOT NULL DEFAULT '',
         complete                INTEGER NOT NULL DEFAULT 0,
         owner_node              TEXT NOT NULL DEFAULT '',
         reservation_expires_at  INTEGER,
@@ -255,6 +256,8 @@ pub struct FsStorage {
     instance: String,
     /// True when blobs and staged parts live under `tenants/<hash-label>/`.
     tenant_scoped: bool,
+    /// How `whole` payloads are stored at rest. Chunked entries ignore it.
+    compression: super::codec::Compression,
 }
 
 /// Result of `state layout`: a compressed snapshot of the old tree and the
@@ -374,6 +377,7 @@ impl FsStorage {
             blob: Arc::new(crate::storage::blob::FsBlobStore),
             instance: String::from("default"),
             tenant_scoped,
+            compression: super::codec::Compression::None,
         })
     }
 
@@ -399,6 +403,7 @@ impl FsStorage {
             blob,
             instance,
             tenant_scoped,
+            compression: super::codec::Compression::None,
         })
     }
 
@@ -482,6 +487,7 @@ impl FsStorage {
             blob,
             instance,
             tenant_scoped,
+            compression: super::codec::Compression::None,
         };
         storage.reconcile()?;
         Ok(storage)
@@ -504,6 +510,7 @@ impl FsStorage {
             blob: Arc::clone(&self.blob),
             instance: self.instance.clone(),
             tenant_scoped: self.tenant_scoped,
+            compression: self.compression,
         }
     }
 
@@ -515,6 +522,70 @@ impl FsStorage {
     /// Namespace key as stored in the shared index. `default` keeps legacy
     /// values verbatim; named instances are prefixed so accounting, chunk
     /// manifests and quota usage stay instance-local.
+    /// Set the at-rest compression mode for `whole` payloads. CDC chunked
+    /// entries are unaffected. Call before serving requests.
+    #[must_use]
+    pub fn with_compression(mut self, compression: super::codec::Compression) -> Self {
+        self.compression = compression;
+        self
+    }
+
+    /// Path of the authoritative whole payload for `id` at its recorded mode.
+    fn blob_path_for_mode(
+        &self,
+        id: &str,
+        namespace: &str,
+        mode: super::codec::Compression,
+    ) -> PathBuf {
+        let base = self.blob_path_for(id, namespace);
+        if mode.is_none() {
+            base
+        } else {
+            base.with_extension(mode.extension())
+        }
+    }
+
+    /// Local plaintext cache path for a compressed payload. Ranged reads
+    /// inflate once into this sparse cache and then slice it like any blob.
+    fn plain_cache_path(&self, id: &str, namespace: &str) -> PathBuf {
+        let base = self.blob_path_for(id, namespace);
+        base.with_extension("plain")
+    }
+
+    /// Read the compression mode recorded on a finalized whole entry.
+    async fn compression_for(&self, id: &str) -> io::Result<super::codec::Compression> {
+        let conn = Arc::clone(&self.conn);
+        let id = id.to_owned();
+        blocking(move || {
+            let conn = lock(&conn)?;
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT compression FROM entries WHERE id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql)?;
+            Ok(raw
+                .as_deref()
+                .and_then(super::codec::Compression::parse)
+                .unwrap_or_default())
+        })
+        .await
+    }
+
+    /// Ensure the plaintext cache of a compressed whole blob exists, then
+    /// return its path. Local instances only (validated at config load), so
+    /// the authoritative packed file is always on disk.
+    fn plain_for(&self, id: &str, mode: super::codec::Compression) -> io::Result<PathBuf> {
+        let plain = self.plain_cache_path(id, &self.namespace);
+        if !plain.is_file() {
+            let packed = self.blob_path_for_mode(id, &self.namespace, mode);
+            mode.decode(&packed, &plain)?;
+        }
+        Ok(plain)
+    }
+
     fn scoped_namespace(&self, namespace: &str) -> String {
         scoped_namespace(&self.instance, namespace)
     }
@@ -528,12 +599,12 @@ impl FsStorage {
     /// blob); a blob that has gone missing or was modified comes back as an
     /// [`EntryHealth`] that is not [`EntryHealth::Ok`].
     pub fn verify_all(&self) -> io::Result<Vec<VerifyReport>> {
-        let rows: Vec<(String, String, i64, String, String)> = {
+        let rows: Vec<(String, String, i64, String, String, String)> = {
             let conn = lock(&self.conn)?;
             let namespace = self.scoped_namespace(&self.namespace);
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, key, size, digest, layout FROM entries \
+                    "SELECT id, key, size, digest, layout, compression FROM entries \
                      WHERE complete = 1 AND namespace = ?1 ORDER BY key",
                 )
                 .map_err(sql)?;
@@ -545,22 +616,51 @@ impl FsStorage {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 })
                 .map_err(sql)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
         };
         let mut reports = Vec::with_capacity(rows.len());
-        for (id, key, size, stored, layout) in rows {
+        for (id, key, size, stored, layout, compression) in rows {
             let recorded = u64::try_from(size).unwrap_or(0);
+            let mode = super::codec::Compression::parse(&compression).unwrap_or_default();
             let health = if layout == "chunked" {
                 self.verify_chunked(&id, recorded, &stored)?
-            } else if !self.blob.local_authoritative() && !self.blob_path(&id).exists() {
+            } else if !self.blob.local_authoritative()
+                && !self.blob_path_for_mode(&id, &self.namespace, mode).exists()
+            {
                 // Remote blobs are verified by their upload digest; their
                 // local cache file is disposable. An empty cache is healthy.
                 EntryHealth::Ok
             } else {
-                let blob = self.blob_path(&id);
+                let blob = if mode.is_none() {
+                    self.blob_path(&id)
+                } else {
+                    // Verify the plaintext, never the packed bytes. Use a
+                    // throwaway file so an offline check leaves no cache.
+                    let packed = self.blob_path_for_mode(&id, &self.namespace, mode);
+                    if !packed.exists() {
+                        reports.push(VerifyReport {
+                            key,
+                            size: recorded,
+                            health: EntryHealth::MissingBlob,
+                        });
+                        continue;
+                    }
+                    let tmp = self.root.join("tmp").join(format!("verify-{id}.plain"));
+                    let _ = std::fs::remove_file(&tmp);
+                    mode.decode(&packed, &tmp)?;
+                    let result = verify_plain_file(&tmp, recorded, &stored)?;
+                    let _ = std::fs::remove_file(&tmp);
+                    reports.push(VerifyReport {
+                        key,
+                        size: recorded,
+                        health: result,
+                    });
+                    continue;
+                };
                 match std::fs::metadata(&blob) {
                     Err(err) if err.kind() == io::ErrorKind::NotFound => EntryHealth::MissingBlob,
                     Err(err) => return Err(err),
@@ -1245,7 +1345,8 @@ impl FsStorage {
         if self.committed_layout(id).await?.as_deref() != Some("whole") {
             return Ok(());
         }
-        let path = self.blob_path(id);
+        let mode = self.compression_for(id).await?;
+        let path = self.blob_path_for_mode(id, &self.namespace, mode);
         if let Err(err) = self.blob.publish(id, &path).await {
             let conn = Arc::clone(&self.conn);
             let id = id.to_owned();
@@ -1602,7 +1703,12 @@ impl StorageBackend for FsStorage {
             }
             let key = key.to_owned();
             let key_hint = key.clone();
-            let blob = self.blob_path(&id);
+            let mode = self.compression_for(&id).await?;
+            let blob = if mode.is_none() {
+                self.blob_path(&id)
+            } else {
+                self.plain_for(&id, mode)?
+            };
             let conn = Arc::clone(&self.conn);
             let chunks_dir = self.root.join("chunks");
             let resolved = blocking(move || {
@@ -1720,7 +1826,9 @@ impl StorageBackend for FsStorage {
             let _gate = self.gate.write().await;
             let id = self.entry_id_for(key);
             let remote_id = id.clone();
-            let blob = self.blob_path(&id);
+            let mode = self.compression_for(&id).await?;
+            let blob = self.blob_path_for_mode(&id, &self.namespace, mode);
+            let plain = self.plain_cache_path(&id, &self.namespace);
             let part = self.part_path(&id);
             let chunks_dir = self.root.join("chunks");
             let conn = Arc::clone(&self.conn);
@@ -1743,6 +1851,10 @@ impl StorageBackend for FsStorage {
                 // files whose refs hit 0 go best-effort in the same window —
                 // the chunk sweeper is the convergence backstop.
                 let _ = std::fs::remove_file(&blob);
+                let _ = std::fs::remove_file(blob.with_extension("blob.zst"));
+                let _ = std::fs::remove_file(blob.with_extension("blob.gz"));
+                let _ = std::fs::remove_file(blob.with_extension("plain"));
+                let _ = std::fs::remove_file(&plain);
                 let _ = std::fs::remove_file(&part);
                 for chunk_id in &chunk_unlinks {
                     let _ = std::fs::remove_file(chunks_dir.join(format!("{chunk_id}.chunk")));
@@ -1908,7 +2020,8 @@ impl StorageBackend for FsStorage {
             let publish_id = id.clone();
             let key = key.to_owned();
             let part = self.part_path(&id);
-            let blob = self.blob_path(&id);
+            let mode = self.compression;
+            let blob = self.blob_path_for_mode(&id, &self.namespace, mode);
             let chunks_dir = self.root.join("chunks");
             let cdc: Option<CdcParams> = self.cdc;
             let conn = Arc::clone(&self.conn);
@@ -1966,7 +2079,7 @@ impl StorageBackend for FsStorage {
                                  created_at = excluded.created_at, \
                                  accessed_at = excluded.accessed_at, complete = 1, \
                                  artifact_key = '', digest = excluded.digest, \
-                                 layout = 'chunked'",
+                                  layout = 'chunked', compression = ''",
                         params![
                             id,
                             key,
@@ -1991,6 +2104,9 @@ impl StorageBackend for FsStorage {
                     // parts sweeper covers a lost delete).
                     if supersedes_blob {
                         let _ = std::fs::remove_file(&blob);
+                        let _ = std::fs::remove_file(blob.with_extension("blob.zst"));
+                        let _ = std::fs::remove_file(blob.with_extension("blob.gz"));
+                        let _ = std::fs::remove_file(blob.with_extension("plain"));
                     }
                     for chunk_id in &chunk_unlinks {
                         let _ = std::fs::remove_file(chunks_dir.join(format!("{chunk_id}.chunk")));
@@ -2003,9 +2119,18 @@ impl StorageBackend for FsStorage {
                 // bounded chunks. The chunk and block publish paths hash while
                 // they copy instead.
                 let digest = digest::hash_file(&part)?;
-                // B5 ordering: blob file first, index commit second.
-                std::fs::rename(&part, &blob)?;
-                let size = std::fs::metadata(&blob)?.len();
+                let size = std::fs::metadata(&part)?.len();
+                // B5 ordering: blob file first, index commit second. With
+                // compression the plaintext part is encoded into a temporary
+                // file and renamed, so a failed encode leaves staged data.
+                if mode.is_none() {
+                    std::fs::rename(&part, &blob)?;
+                } else {
+                    let packed_tmp = blob.with_extension("compressing");
+                    mode.encode(&part, &packed_tmp)?;
+                    std::fs::rename(&packed_tmp, &blob)?;
+                    let _ = std::fs::remove_file(&part);
+                }
                 let size = i64::try_from(size)
                     .map_err(|_| io::Error::other("blob exceeds SQLite integer range"))?;
                 let mut conn = lock(&conn)?;
@@ -2026,16 +2151,25 @@ impl StorageBackend for FsStorage {
                 tx.execute(
                     "INSERT INTO entries \
                          (id, key, version, size, created_at, accessed_at, complete, \
-                          owner_node, artifact_key, digest, layout, namespace) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, '', '', ?6, 'whole', ?7) \
+                          owner_node, artifact_key, digest, layout, namespace, compression) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, '', '', ?6, 'whole', ?7, ?8) \
                          ON CONFLICT(id) DO UPDATE SET \
                              key = excluded.key, version = excluded.version, \
                              size = excluded.size, \
                              created_at = excluded.created_at, \
                              accessed_at = excluded.accessed_at, complete = 1, \
                              artifact_key = '', digest = excluded.digest, \
-                             layout = 'whole'",
-                    params![id, key, version, size, created_at, digest, namespace],
+                             layout = 'whole', compression = excluded.compression",
+                    params![
+                        id,
+                        key,
+                        version,
+                        size,
+                        created_at,
+                        digest,
+                        namespace,
+                        mode.as_str()
+                    ],
                 )
                 .map_err(sql)?;
                 let used = namespace_used_bytes(&tx, &namespace)?;
@@ -2418,6 +2552,9 @@ impl StorageBackend for FsStorage {
                     // converge through the boot/parts/chunk sweeps).
                     if supersedes_blob {
                         let _ = std::fs::remove_file(&blob);
+                let _ = std::fs::remove_file(blob.with_extension("blob.zst"));
+                let _ = std::fs::remove_file(blob.with_extension("blob.gz"));
+                let _ = std::fs::remove_file(blob.with_extension("plain"));
                     }
                     for chunk_id in &chunk_unlinks {
                         let _ = std::fs::remove_file(chunks_dir.join(format!("{chunk_id}.chunk")));
@@ -2644,6 +2781,9 @@ impl StorageBackend for FsStorage {
                     // staging area, best-effort after the commit.
                     if supersedes_blob {
                         let _ = std::fs::remove_file(&blob);
+                let _ = std::fs::remove_file(blob.with_extension("blob.zst"));
+                let _ = std::fs::remove_file(blob.with_extension("blob.gz"));
+                let _ = std::fs::remove_file(blob.with_extension("plain"));
                     }
                     for chunk_id in &chunk_unlinks {
                         let _ = std::fs::remove_file(chunks_dir.join(format!("{chunk_id}.chunk")));
@@ -3302,7 +3442,7 @@ fn entry_id_in(namespace: &str, key: &str) -> String {
 ///   3: v1.2 multi-tenant - the `namespace` column (workstream F: the
 ///      namespace is part of a row's identity and the unit the accounting
 ///      and the quotas count in).
-const SCHEMA_VERSION: u64 = 4;
+const SCHEMA_VERSION: u64 = 5;
 
 /// One schema migration step: brings an index at the listed version's
 /// predecessor up to that version. Bodies stay introspection-guarded so a
@@ -3320,7 +3460,28 @@ const MIGRATIONS: &[(u64, &str, Migration)] = &[
     (2, "v1.1 CDC layout column", migrate_v2_layout),
     (3, "v1.2 namespace column", migrate_v3_namespace),
     (4, "v1.4 read-hit counter", migrate_v4_hits),
+    (5, "v1.4 payload compression marker", migrate_v5_compression),
 ];
+
+/// Column recording how a `whole` blob is stored. Existing rows are
+/// uncompressed, so the empty default is correct for every upgraded index.
+fn migrate_v5_compression(conn: &Connection) -> io::Result<()> {
+    let present: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('entries') WHERE name = 'compression'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if present == 0 {
+        conn.execute(
+            "ALTER TABLE entries ADD COLUMN compression TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
+}
 
 /// v1.4 retention needs a per-entry read count. Existing rows start at zero
 /// hits, so retention rules with `min_hits` do not evict them until they are
@@ -3493,6 +3654,7 @@ fn verify_schema(conn: &Connection) -> io::Result<()> {
                 "created_at",
                 "accessed_at",
                 "hits",
+                "compression",
                 "complete",
                 "owner_node",
                 "reservation_expires_at",
@@ -3736,6 +3898,35 @@ fn sql(err: rusqlite::Error) -> io::Error {
 /// non-negative integers, so a negative read means a corrupt database and
 /// collapses to 0 here rather than panicking a worker thread. (rusqlite
 /// 0.41 dropped the lossy `u64: FromSql` impl; INTEGER is a signed i64.)
+/// Health of a plaintext blob file against its recorded size and digest.
+fn verify_plain_file(path: &Path, recorded: u64, stored: &str) -> io::Result<EntryHealth> {
+    match std::fs::metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(EntryHealth::MissingBlob),
+        Err(err) => Err(err),
+        Ok(meta) => {
+            let on_disk = meta.len();
+            if on_disk != recorded {
+                Ok(EntryHealth::SizeMismatch {
+                    expected: recorded,
+                    actual: on_disk,
+                })
+            } else if stored.is_empty() {
+                Ok(EntryHealth::MissingDigest)
+            } else {
+                let actual = digest::hash_file(path)?;
+                Ok(if actual == stored {
+                    EntryHealth::Ok
+                } else {
+                    EntryHealth::DigestMismatch {
+                        expected: stored.to_owned(),
+                        actual,
+                    }
+                })
+            }
+        }
+    }
+}
+
 fn sql_u64(int: i64) -> u64 {
     u64::try_from(int).unwrap_or(0)
 }
@@ -3824,6 +4015,68 @@ mod storage_fs {
         drop(held);
         assert_eq!(storage.sweep_chunk_locks(), 1);
         assert_eq!(len(&storage), 0);
+    }
+
+    #[tokio::test]
+    async fn compressed_blobs_round_trip_with_ranged_reads_and_verify() {
+        use crate::storage::codec::Compression;
+
+        let payload = b"compression round trip payload".repeat(64);
+        for mode in [Compression::Zstd, Compression::Gzip] {
+            let dir = TestDir::new();
+            let storage = FsStorage::open(dir.path())
+                .expect("open")
+                .with_compression(mode);
+            storage
+                .put_stream("packed", bytes(&payload))
+                .await
+                .expect("put");
+            storage.finalize("packed").await.expect("finalize");
+
+            let stat = storage
+                .stat("packed")
+                .await
+                .expect("stat")
+                .expect("visible");
+            assert_eq!(stat.size, payload.len() as u64, "plaintext size recorded");
+
+            let mut packed = Vec::new();
+            for entry in std::fs::read_dir(dir.path().join("blobs")).expect("blobs") {
+                packed.push(entry.expect("entry").path());
+            }
+            assert_eq!(packed.len(), 1, "one authoritative blob");
+            assert!(
+                packed[0].to_string_lossy().ends_with(mode.extension()),
+                "stored at the compressed path: {:?}",
+                packed[0]
+            );
+
+            let full = read_all(
+                storage
+                    .get_range("packed", 0..payload.len() as u64)
+                    .await
+                    .expect("full"),
+            )
+            .await;
+            assert_eq!(full, payload, "full read decompresses");
+            let mid = read_all(storage.get_range("packed", 100..120).await.expect("mid")).await;
+            assert_eq!(
+                mid,
+                payload[100..120],
+                "ranged read slices the plaintext cache"
+            );
+
+            let reports = storage.verify_all().expect("verify");
+            assert_eq!(reports.len(), 1);
+            assert!(
+                reports[0].is_ok(),
+                "stored digest matches plaintext: {reports:?}"
+            );
+
+            storage.delete("packed").await.expect("delete");
+            assert!(!packed[0].exists(), "authoritative blob removed");
+            assert!(!dir.path().join("blobs").join("packed.plain").exists());
+        }
     }
 
     #[tokio::test]

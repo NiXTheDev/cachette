@@ -222,13 +222,21 @@ async fn serve(config: Config, cli: Cli) -> Result<(), Box<dyn Error>> {
     let mut default_fs: Option<Arc<FsStorage>> = None;
     for instance in &config.storage.instances {
         let blob = cachette::storage::blob::from_config(instance)?;
-        let fs = Arc::new(FsStorage::open_instance_with_store(
-            &instance.path,
-            &config.data_path,
-            cdc_for(instance),
-            blob,
-            instance.name.clone(),
-        )?);
+        let compression = instance
+            .compression
+            .as_deref()
+            .and_then(cachette::storage::codec::Compression::parse)
+            .unwrap_or_default();
+        let fs = Arc::new(
+            FsStorage::open_instance_with_store(
+                &instance.path,
+                &config.data_path,
+                cdc_for(instance),
+                blob,
+                instance.name.clone(),
+            )?
+            .with_compression(compression),
+        );
         if instance.name == "default" {
             default_fs = Some(fs.clone());
         }

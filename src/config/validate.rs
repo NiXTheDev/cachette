@@ -97,6 +97,28 @@ fn validate_v13(config: &Config) -> Result<(), ConfigError> {
         {
             return Err(ConfigError::CdcAvgRange { value: avg });
         }
+        if let Some(raw) = instance.compression.as_deref() {
+            let mode = crate::storage::codec::Compression::parse(raw).ok_or_else(|| {
+                ConfigError::InSection {
+                    section: String::from("storage.instances"),
+                    msg: format!(
+                        "instance {:?} has unknown compression {raw:?} (use none/zstd/gzip)",
+                        instance.name
+                    ),
+                }
+            })?;
+            if !mode.is_none()
+                && !crate::storage::blob::capabilities_for(instance.kind).atomic_commit
+            {
+                return Err(ConfigError::InSection {
+                    section: String::from("storage.instances"),
+                    msg: format!(
+                        "instance {:?} is a remote store; compression is supported on local fs instances only",
+                        instance.name
+                    ),
+                });
+            }
+        }
         if cdc_enabled && !crate::storage::blob::capabilities_for(instance.kind).chunked {
             return Err(ConfigError::InSection {
                 section: String::from("storage.cdc"),
@@ -441,7 +463,7 @@ mod tests {
 
     use crate::config::{
         AuthMode, ForgeAuthConfig, OidcConfig, OidcIssuerConfig, QuotaRuleConfig,
-        RuntimeForgeConfig, StorageInstanceConfig,
+        RuntimeForgeConfig, StorageInstanceConfig, StorageKind,
     };
 
     /// Enabled Plane B surface. Validation only checks the block's shape -
@@ -599,6 +621,28 @@ mod tests {
         assert!(
             matches!(err, ConfigError::EmptyStoragePath),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_instance_compression_is_rejected() {
+        let mut config = Config::default();
+        config.storage.instances.push(StorageInstanceConfig {
+            compression: Some(String::from("brotli")),
+            ..Default::default()
+        });
+        assert!(validate(&config).is_err(), "unknown codec");
+
+        let mut remote = Config::default();
+        remote.storage.instances.push(StorageInstanceConfig {
+            kind: StorageKind::S3,
+            bucket: Some(String::from("bucket")),
+            compression: Some(String::from("zstd")),
+            ..Default::default()
+        });
+        assert!(
+            validate(&remote).is_err(),
+            "remote stores have no local blob to compress"
         );
     }
 

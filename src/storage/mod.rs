@@ -36,6 +36,7 @@ use crate::config::KeyCase;
 pub mod azure;
 pub mod blob;
 pub mod cdc;
+pub mod codec;
 pub mod copyparty;
 pub mod digest;
 pub mod eviction;

@@ -231,21 +231,28 @@ fn open_named_storage(
             )
         })?;
     let blob = crate::storage::blob::from_config(instance)?;
+    let compression = instance
+        .compression
+        .as_deref()
+        .and_then(crate::storage::codec::Compression::parse)
+        .unwrap_or_default();
     if readonly {
-        return FsStorage::open_readonly_instance_with_store(
+        return Ok(FsStorage::open_readonly_instance_with_store(
             &instance.path,
             &config.data_path,
             blob,
             instance.name.clone(),
-        );
+        )?
+        .with_compression(compression));
     }
-    FsStorage::open_instance_with_store(
+    Ok(FsStorage::open_instance_with_store(
         &instance.path,
         &config.data_path,
         None,
         blob,
         instance.name.clone(),
-    )
+    )?
+    .with_compression(compression))
 }
 
 /// Build a small current-thread runtime for the async ops bodies (the server's
