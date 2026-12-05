@@ -127,6 +127,7 @@ const SCHEMA: &str = "
         size                    INTEGER NOT NULL,
         created_at              INTEGER NOT NULL,
         accessed_at             INTEGER NOT NULL,
+        hits                    INTEGER NOT NULL DEFAULT 0,
         complete                INTEGER NOT NULL DEFAULT 0,
         owner_node              TEXT NOT NULL DEFAULT '',
         reservation_expires_at  INTEGER,
@@ -1621,7 +1622,7 @@ impl StorageBackend for FsStorage {
                     return Err(invalid_range("range start past end of entry"));
                 }
                 conn.execute(
-                    "UPDATE entries SET accessed_at = ?1 WHERE id = ?2",
+                    "UPDATE entries SET accessed_at = ?1, hits = hits + 1 WHERE id = ?2",
                     params![unix_now(), id],
                 )
                 .map_err(sql)?;
@@ -1763,7 +1764,7 @@ impl StorageBackend for FsStorage {
                 let conn = lock(&conn)?;
                 let stat = conn
                     .query_row(
-                        "SELECT key, size, created_at, accessed_at \
+                        "SELECT key, size, created_at, accessed_at, hits \
                          FROM entries WHERE id = ?1 AND complete = 1",
                         [&id],
                         |row| {
@@ -1772,6 +1773,7 @@ impl StorageBackend for FsStorage {
                                 size: sql_u64(row.get(1)?),
                                 created_at: sql_u64(row.get(2)?),
                                 accessed_at: sql_u64(row.get(3)?),
+                                hits: sql_u64(row.get(4)?),
                             })
                         },
                     )
@@ -1792,7 +1794,7 @@ impl StorageBackend for FsStorage {
                 let conn = lock(&conn)?;
                 let mut stmt = conn
                     .prepare(
-                        "SELECT key, size, created_at, accessed_at FROM entries \
+                        "SELECT key, size, created_at, accessed_at, hits FROM entries \
                          WHERE complete = 1 AND namespace = ?1 ORDER BY key",
                     )
                     .map_err(sql)?;
@@ -1803,6 +1805,7 @@ impl StorageBackend for FsStorage {
                             size: sql_u64(row.get(1)?),
                             created_at: sql_u64(row.get(2)?),
                             accessed_at: sql_u64(row.get(3)?),
+                            hits: sql_u64(row.get(4)?),
                         })
                     })
                     .map_err(sql)?;
@@ -3299,7 +3302,7 @@ fn entry_id_in(namespace: &str, key: &str) -> String {
 ///   3: v1.2 multi-tenant - the `namespace` column (workstream F: the
 ///      namespace is part of a row's identity and the unit the accounting
 ///      and the quotas count in).
-const SCHEMA_VERSION: u64 = 3;
+const SCHEMA_VERSION: u64 = 4;
 
 /// One schema migration step: brings an index at the listed version's
 /// predecessor up to that version. Bodies stay introspection-guarded so a
@@ -3316,7 +3319,29 @@ const MIGRATIONS: &[(u64, &str, Migration)] = &[
     ),
     (2, "v1.1 CDC layout column", migrate_v2_layout),
     (3, "v1.2 namespace column", migrate_v3_namespace),
+    (4, "v1.4 read-hit counter", migrate_v4_hits),
 ];
+
+/// v1.4 retention needs a per-entry read count. Existing rows start at zero
+/// hits, so retention rules with `min_hits` do not evict them until they are
+/// actually read again.
+fn migrate_v4_hits(conn: &Connection) -> io::Result<()> {
+    let present: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('entries') WHERE name = 'hits'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if present == 0 {
+        conn.execute(
+            "ALTER TABLE entries ADD COLUMN hits INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
+}
 
 /// Task 21 + task 50: `artifact_key` lets a reservation carry the artifact
 /// key it will publish under while `key` stays the reservation's own
@@ -3467,6 +3492,7 @@ fn verify_schema(conn: &Connection) -> io::Result<()> {
                 "size",
                 "created_at",
                 "accessed_at",
+                "hits",
                 "complete",
                 "owner_node",
                 "reservation_expires_at",

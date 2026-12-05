@@ -11,7 +11,7 @@ use crate::auth::{AuthPolicy, Namespace, TokenStore};
 use crate::cluster::PeerTable;
 use crate::cluster::quota::ClusterQuota;
 use crate::cluster::relay::ClusterRelay;
-use crate::config::{Config, KeyCase, MinFree, OidcConfig, Quotas, glob_matches};
+use crate::config::{Config, KeyCase, MinFree, OidcConfig, Quotas, Retention, glob_matches};
 use crate::metrics::Metrics;
 use crate::storage::StorageBackend;
 use crate::tls::PeerPins;
@@ -222,6 +222,8 @@ pub struct AppState {
     /// §5). Swapped wholesale by a SIGHUP reload; the default has no quotas,
     /// so every namespace is unlimited.
     pub quotas: Arc<RwLock<Arc<Quotas>>>,
+    /// Per-namespace retention rules (v1.4), swapped on SIGHUP reload.
+    pub retention: Arc<RwLock<Arc<Retention>>>,
     /// Cluster gossip: peer quota votes and per-(instance, namespace) usage.
     pub cluster_quota: Arc<RwLock<ClusterQuota>>,
     /// Runner-visible base URL (`[server] external_url`, resolved from `listen`
@@ -277,6 +279,7 @@ impl AppState {
             cache: Arc::new(RwLock::new(CacheLimits::default())),
             namespaces: Arc::new(std::collections::BTreeMap::new()),
             quotas: Arc::new(RwLock::new(Arc::new(Quotas::default()))),
+            retention: Arc::new(RwLock::new(Arc::new(Retention::default()))),
             cluster_quota: Arc::new(RwLock::new(ClusterQuota::default())),
             external_url: None,
             relay: None,
@@ -521,6 +524,12 @@ impl AppState {
     }
 
     /// Replace the live quota rules (boot + SIGHUP reload).
+    pub fn set_retention(&self, retention: Retention) {
+        if let Ok(mut slot) = self.retention.write() {
+            *slot = Arc::new(retention);
+        }
+    }
+
     pub fn set_quotas(&self, quotas: Quotas) {
         *self
             .quotas

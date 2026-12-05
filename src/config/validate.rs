@@ -60,6 +60,7 @@ pub(crate) fn validate(config: &Config) -> Result<(), ConfigError> {
     }
     validate_namespaces(&config.storage.namespaces)?;
     validate_quotas(&config.storage.quotas)?;
+    config.storage.retention.parse().map(|_| ())?;
     validate_oidc(config)?;
     validate_runtime(&config.auth.runtime)?;
     validate_tenancy(config)?;

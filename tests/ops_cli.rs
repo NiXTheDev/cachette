@@ -360,6 +360,32 @@ fn maintenance_commands_filter_by_namespace() {
 }
 
 #[test]
+fn cache_retention_preview_lists_candidates_without_deleting() {
+    let dir = TestDir::new("retention");
+    let data = data_dir(dir.path());
+    seed_entry(&data, "cold-key", b"v");
+    let mut body = base_config(dir.path(), "127.0.0.1:0", false);
+    body.push_str("\n[storage.retention.default]\nmin_hits = 1\n");
+    let config = write_config_body(dir.path(), &body);
+
+    let (code, out) = run_cli(&config, &["cache", "retention"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("cold-key"), "{out}");
+    assert!(out.contains("1 retention candidate"), "{out}");
+
+    let (code, out) = run_cli(&config, &["cache", "retention", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let rows = json_output(&out);
+    let rows = rows.as_array().expect("array");
+    assert_eq!(rows.len(), 1, "{out}");
+    assert_eq!(rows[0]["key"], "cold-key", "{out}");
+
+    let (code, out) = run_cli(&config, &["cache", "list", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(json_output(&out).to_string().contains("cold-key"));
+}
+
+#[test]
 fn gc_json_reports_the_full_reap_report() {
     let dir = TestDir::new("gc-json");
     let data = data_dir(dir.path());

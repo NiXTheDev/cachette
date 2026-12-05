@@ -21,6 +21,7 @@ mod error;
 pub mod example;
 mod min_free;
 mod quotas;
+mod retention;
 mod sections;
 mod v13;
 mod validate;
@@ -29,6 +30,7 @@ pub use error::ConfigError;
 pub use min_free::MinFree;
 pub(crate) use quotas::glob_matches;
 pub use quotas::{Quotas, QuotasConfig};
+pub use retention::{Retention, RetentionConfig, RetentionRule, RetentionRuleConfig};
 pub use sections::*;
 pub(crate) use v13::normalize;
 pub use v13::{ForgeAuthConfig, QuotaRuleConfig, QuotaScope, StorageInstanceConfig, StorageKind};
@@ -265,6 +267,12 @@ pub fn runtime_quotas(config: &Config) -> Result<Quotas, ConfigError> {
     let mut quotas = config.storage.quotas.parse()?;
     quotas.apply_v13(&config.quota)?;
     Ok(quotas)
+}
+
+/// Parse `[storage.retention]` for the runtime; validation uses the same
+/// routine so a validated config always parses here.
+pub fn runtime_retention(config: &Config) -> Result<retention::Retention, ConfigError> {
+    config.storage.retention.parse()
 }
 
 /// Pure loader core: TOML text + env pairs in, resolved `Config` out.

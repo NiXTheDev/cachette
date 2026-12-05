@@ -65,6 +65,14 @@ pub enum ConfigError {
     #[error("cache.reservation_max_lifetime_seconds must be greater than 0")]
     ZeroReservationMaxLifetime,
 
+    /// `[storage.retention]` has no `default` rule.
+    #[error("storage.retention must have a default rule")]
+    RetentionDefaultMissing,
+
+    /// A retention rule has an invalid key or trigger value.
+    #[error("invalid storage.retention rule {key}: {msg}")]
+    RetentionValue { key: String, msg: String },
+
     /// `[server] max_chunk_bytes` is zero.
     #[error("server.max_chunk_bytes must be greater than 0")]
     ZeroMaxChunkBytes,

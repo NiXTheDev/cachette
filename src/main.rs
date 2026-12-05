@@ -169,6 +169,7 @@ async fn serve(config: Config, cli: Cli) -> Result<(), Box<dyn Error>> {
     // §5): parsed once at boot, like the namespace mapping; validation has
     // already proven the table parses, so this cannot fail late.
     state.set_quotas(config::runtime_quotas(&config)?);
+    state.set_retention(config::runtime_retention(&config)?);
     // OIDC bearer verification (v1.1 workstream A): when `[auth.oidc]`
     // enabled, build the JWKS cache + verifier and hang them on the state.
     // A failure is boot-fatal; a disabled/absent table is a silent no-op, so
@@ -431,7 +432,8 @@ async fn serve(config: Config, cli: Cli) -> Result<(), Box<dyn Error>> {
         Arc::new(LeaseSet::new(DEFAULT_BORROW_TTL)),
     )
     .with_metrics(state.metrics.clone())
-    .with_quotas(Arc::clone(&state.quotas));
+    .with_quotas(Arc::clone(&state.quotas))
+    .with_retention(Arc::clone(&state.retention));
     let mut eviction_targets: Vec<(Arc<FsStorage>, config::MinFree, String, std::path::PathBuf)> =
         fs_backends
             .iter()

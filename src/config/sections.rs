@@ -95,6 +95,9 @@ pub struct StorageConfig {
     /// §5): a `default` plus exact and wildcard overrides. Absent or empty
     /// means every namespace is unlimited.
     pub quotas: QuotasConfig,
+    /// Per-namespace retention rules (v1.4): `default` plus exact/wildcard
+    /// overrides; absent or empty means retention is off.
+    pub retention: super::retention::RetentionConfig,
     /// v1.3 repeatable `[[storage]]` instances. A legacy `[storage.fs]` config
     /// gets a synthesized `default` instance at load time.
     pub instances: Vec<StorageInstanceConfig>,
@@ -110,6 +113,7 @@ impl Default for StorageConfig {
             cdc: CdcConfig::default(),
             namespaces: BTreeMap::new(),
             quotas: QuotasConfig::default(),
+            retention: super::retention::RetentionConfig::default(),
             instances: Vec::new(),
             routes: BTreeMap::new(),
         }

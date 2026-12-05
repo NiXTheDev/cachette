@@ -65,6 +65,8 @@ pub struct EntryStat {
     pub created_at: u64,
     /// Unix seconds of the last ranged read (LRU input, plan task 11).
     pub accessed_at: u64,
+    /// Number of reads since publish (v1.4 retention `min_hits` input).
+    pub hits: u64,
 }
 
 /// Entry row shared by the FS backend and its metadata index (plan task 9
@@ -594,6 +596,7 @@ struct Visible {
     data: Vec<u8>,
     created_at: u64,
     accessed_at: u64,
+    hits: u64,
 }
 
 impl MemoryStorage {
@@ -665,6 +668,7 @@ impl StorageBackend for MemoryStorage {
             let end = range.end.min(size);
             let bytes = entry.data[range.start as usize..end as usize].to_vec();
             entry.accessed_at = unix_now();
+            entry.hits += 1;
             let stream: ByteStream<'a> = Box::pin(std::io::Cursor::new(bytes));
             Ok(stream)
         })
@@ -695,6 +699,7 @@ impl StorageBackend for MemoryStorage {
                     size: entry.data.len() as u64,
                     created_at: entry.created_at,
                     accessed_at: entry.accessed_at,
+                    hits: entry.hits,
                 }))
         })
     }
@@ -711,6 +716,7 @@ impl StorageBackend for MemoryStorage {
                     size: entry.data.len() as u64,
                     created_at: entry.created_at,
                     accessed_at: entry.accessed_at,
+                    hits: entry.hits,
                 })
                 .collect();
             entries.sort_by(|a, b| a.key.cmp(&b.key));
@@ -732,6 +738,7 @@ impl StorageBackend for MemoryStorage {
                             data: staged.data,
                             created_at: staged.created_at,
                             accessed_at: staged.created_at,
+                            hits: 0,
                         },
                     );
                     Ok(())
@@ -956,6 +963,7 @@ impl StorageBackend for MemoryStorage {
                     data,
                     created_at,
                     accessed_at: created_at,
+                    hits: 0,
                 },
             );
             ns.reservations.remove(cache_id);
@@ -1025,6 +1033,7 @@ impl StorageBackend for MemoryStorage {
                     data,
                     created_at,
                     accessed_at: created_at,
+                    hits: 0,
                 },
             );
             ns.reservations.remove(cache_id);

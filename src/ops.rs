@@ -403,7 +403,8 @@ async fn cache(
     // Listing and dry-run pruning only read the WAL snapshot, so they work
     // while the server is running. Real pruning still needs the data-dir lock.
     let readonly = matches!(action, CacheCommand::List { .. })
-        || matches!(action, CacheCommand::Prune { dry_run: true, .. });
+        || matches!(action, CacheCommand::Prune { dry_run: true, .. })
+        || matches!(action, CacheCommand::Retention { .. });
     let _lock = if readonly {
         None
     } else {
@@ -481,7 +482,41 @@ async fn cache(
             );
             Ok(0)
         }
+        CacheCommand::Retention { json } => {
+            let retention = crate::config::runtime_retention(config)?;
+            let candidates =
+                crate::storage::eviction::retention_candidates(&storage, &retention).await?;
+            if *json {
+                let rows: Vec<RetentionJson<'_>> = candidates
+                    .iter()
+                    .map(|(namespace, key, size)| RetentionJson {
+                        namespace,
+                        key,
+                        size: *size,
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for (namespace, key, size) in &candidates {
+                    println!("{namespace}: {key} ({size} bytes)");
+                }
+                println!(
+                    "{} retention candidate{}",
+                    candidates.len(),
+                    if candidates.len() == 1 { "" } else { "s" }
+                );
+            }
+            Ok(0)
+        }
     }
+}
+
+/// Serializable row for `cache retention --json`.
+#[derive(serde::Serialize)]
+struct RetentionJson<'a> {
+    namespace: &'a str,
+    key: &'a str,
+    size: u64,
 }
 
 /// Serializable entry row for `cache --json`.

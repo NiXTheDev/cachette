@@ -129,6 +129,8 @@ Eviction order, when the global floor (`min_free`) or a namespace quota is press
 
 The admin's `max_size` / `min_free` floor is absolute: no namespace, however greedy, can push the disk below it, and the reservation TTL reaper and the CDC sweeper only ever touch their own namespace's rows.
 
+**Retention (v1.4).** `[storage.retention]` takes a required `default` rule plus exact/pattern overrides, each with optional `max_age`, `max_entries` and `min_hits` triggers. `max_age` measures time since the last read, `min_hits` counts reads since publish, and `max_entries` keeps the newest N by last-read time. Any trigger fires; leased rows are skipped; retention runs before quotas and the global floor. `cachette cache retention` previews the same candidate list the sweep uses (add `--json` for rows).
+
 ### 6. Observability
 
 - `cachette cache list --namespace <ns>`, `cachette cache prune --namespace <ns>`, and a `--namespaces` section in `cachette doctor` (entries, bytes, quota, usage per namespace).

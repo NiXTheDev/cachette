@@ -35,7 +35,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::config::{Eviction, MinFree, Quotas};
+use crate::config::{Eviction, MinFree, Quotas, Retention};
 
 use super::EntryStat;
 use super::StorageBackend;
@@ -272,6 +272,8 @@ pub struct SweepReport {
     /// Bytes freed per namespace by the quota phase (empty when no
     /// namespace was over its limit).
     pub quota_freed: Vec<(String, u64)>,
+    /// Bytes reclaimed by the retention phase, per namespace.
+    pub retention_freed: Vec<(String, u64)>,
     /// Sum of evicted entry sizes.
     pub bytes_freed: u64,
     /// Why the sweep stopped.
@@ -292,6 +294,64 @@ pub struct EvictionService {
     /// `docs/shared-cache.md` §5); the default enforces none.
     /// Shared handle so SIGHUP quota reloads reach the background sweep.
     quotas: Arc<RwLock<Arc<Quotas>>>,
+    /// Per-namespace retention rules (v1.4); shared so SIGHUP reloads reach
+    /// the periodic sweep.
+    retention: Arc<RwLock<Arc<Retention>>>,
+}
+
+/// Rows that break any retention rule, as `(namespace, key, size)`. Shared by
+/// the periodic sweep and the offline dry-run preview so both see the same
+/// candidates. Leases are applied by the caller (the preview has none).
+pub async fn retention_candidates<S: StorageBackend + ?Sized>(
+    storage: &S,
+    retention: &Retention,
+) -> std::io::Result<Vec<(String, String, u64)>> {
+    if !retention.is_configured() {
+        return Ok(Vec::new());
+    }
+    let now = super::unix_now();
+    let mut out = Vec::new();
+    for (namespace, _) in storage.instance_usage_by_namespace().await? {
+        let Some(rule) = retention.rule_for(&namespace) else {
+            continue;
+        };
+        if rule.is_empty() {
+            continue;
+        }
+        let entries = storage.scoped(&namespace).list().await?;
+        let mut stale: Vec<&EntryStat> = entries
+            .iter()
+            .filter(|entry| {
+                let too_old = rule
+                    .max_age_seconds
+                    .is_some_and(|max| now.saturating_sub(entry.accessed_at) > max);
+                let too_cold = rule.min_hits.is_some_and(|min| entry.hits < min);
+                too_old || too_cold
+            })
+            .collect();
+        if let Some(max) = rule.max_entries
+            && entries.len() as u64 > max
+        {
+            let mut newest_first: Vec<&EntryStat> = entries.iter().collect();
+            newest_first.sort_by(|a, b| {
+                b.accessed_at
+                    .cmp(&a.accessed_at)
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| b.key.cmp(&a.key))
+            });
+            for entry in newest_first.into_iter().skip(max as usize) {
+                if !stale.iter().any(|current| current.key == entry.key) {
+                    stale.push(entry);
+                }
+            }
+        }
+        out.extend(
+            stale
+                .into_iter()
+                .map(|entry| (namespace.clone(), entry.key.clone(), entry.size)),
+        );
+    }
+    Ok(out)
 }
 
 impl EvictionService {
@@ -305,6 +365,7 @@ impl EvictionService {
             budget: DEFAULT_SWEEP_BUDGET,
             metrics: None,
             quotas: Arc::new(RwLock::new(Arc::new(Quotas::default()))),
+            retention: Arc::new(RwLock::new(Arc::new(Retention::default()))),
         }
     }
 
@@ -321,6 +382,14 @@ impl EvictionService {
     #[must_use]
     pub fn with_quotas(mut self, quotas: Arc<RwLock<Arc<Quotas>>>) -> Self {
         self.quotas = quotas;
+        self
+    }
+
+    /// Attach per-namespace retention rules; stale entries are reclaimed at
+    /// the start of every sweep, before quotas and the global floor.
+    #[must_use]
+    pub fn with_retention(mut self, retention: Arc<RwLock<Arc<Retention>>>) -> Self {
+        self.retention = retention;
         self
     }
 
@@ -357,9 +426,18 @@ impl EvictionService {
         let mut report = SweepReport {
             evicted: Vec::new(),
             quota_freed: Vec::new(),
+            retention_freed: Vec::new(),
             bytes_freed: 0,
             outcome: SweepOutcome::FloorReached,
         };
+        // Retention removes stale/unused rows before capacity is judged, so
+        // the quota and floor phases see the post-retention usage.
+        if self.policy != Eviction::None {
+            self.sweep_retention(storage, capacity, &mut report).await?;
+            if report.outcome == SweepOutcome::BudgetExhausted {
+                return Ok(report);
+            }
+        }
         // Quotas need eviction to be enforceable; `none` leaves them as
         // advisory limits (the admin chose "never delete").
         let quotas = Arc::clone(
@@ -428,6 +506,50 @@ impl EvictionService {
     /// limit, worst excess first, before the global floor is considered.
     /// Returns `true` when a namespace is still over its limit after the
     /// pass (every candidate leased or missing).
+    /// Reclaim rows that break a namespace's retention rules. The candidate
+    /// list comes from [`retention_candidates`], the same path the offline
+    /// dry-run preview uses, so a preview never disagrees with the sweep.
+    async fn sweep_retention<S: StorageBackend + ?Sized>(
+        &self,
+        storage: &S,
+        capacity: &mut Capacity,
+        report: &mut SweepReport,
+    ) -> std::io::Result<()> {
+        let retention = Arc::clone(
+            &self
+                .retention
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !retention.is_configured() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let mut freed_by_namespace = std::collections::BTreeMap::new();
+        for (namespace, key, size) in retention_candidates(storage, &retention).await? {
+            if self.leases.is_leased(&key) {
+                continue;
+            }
+            if started.elapsed() >= self.budget {
+                report.outcome = SweepOutcome::BudgetExhausted;
+                break;
+            }
+            storage.scoped(&namespace).delete(&key).await?;
+            report.bytes_freed += size;
+            report.evicted.push(key);
+            capacity.note_evicted(size);
+            if let Some(metrics) = self.metrics.as_ref() {
+                metrics.inc_evictions();
+            }
+            *freed_by_namespace.entry(namespace).or_insert(0u64) += size;
+        }
+        for (namespace, freed) in freed_by_namespace {
+            tracing::info!(namespace = %namespace, freed, "retention reclaimed entries");
+            report.retention_freed.push((namespace, freed));
+        }
+        Ok(())
+    }
+
     async fn sweep_quotas<S: StorageBackend + ?Sized>(
         &self,
         storage: &S,
@@ -643,7 +765,7 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::config::QuotasConfig;
+    use crate::config::{QuotasConfig, RetentionConfig, RetentionRuleConfig};
     use crate::storage::ByteStream;
     use crate::storage::MemoryStorage;
     use crate::storage::fs::FsStorage;
@@ -691,6 +813,7 @@ mod tests {
             size,
             created_at,
             accessed_at,
+            hits: 0,
         }
     }
 
@@ -989,6 +1112,66 @@ mod tests {
             .expect("sweep");
         assert!(report.evicted.is_empty());
         assert_eq!(report.outcome, SweepOutcome::FloorReached);
+    }
+
+    fn retention(default: RetentionRuleConfig) -> Arc<RwLock<Arc<Retention>>> {
+        let mut config = RetentionConfig::default();
+        config.0.insert(String::from("default"), default);
+        Arc::new(RwLock::new(Arc::new(
+            config.parse().expect("retention parses"),
+        )))
+    }
+
+    #[tokio::test]
+    async fn retention_evicts_entries_below_min_hits() {
+        let storage = MemoryStorage::new();
+        for key in ["a", "b", "c"] {
+            seed(&storage, key, &[0_u8; 10]).await;
+        }
+        // Two reads: `b` is the only entry still at zero hits.
+        for key in ["a", "c"] {
+            let _ = storage.get_range(key, 0..1).await.expect("read");
+        }
+        let service = service(Eviction::Lru).with_retention(retention(RetentionRuleConfig {
+            min_hits: Some(1),
+            ..Default::default()
+        }));
+        let mut capacity = Capacity {
+            total: 100,
+            used: 30,
+            min_free: 0,
+            max_size: 0,
+        };
+        let report = service.sweep(&storage, &mut capacity).await.expect("sweep");
+        assert_eq!(report.evicted, vec![String::from("b")]);
+        assert_eq!(report.retention_freed, vec![(String::new(), 10)]);
+        assert_eq!(storage.stat("b").await.expect("stat"), None);
+        assert!(storage.stat("a").await.expect("stat").is_some());
+    }
+
+    #[tokio::test]
+    async fn retention_caps_entries_per_namespace() {
+        let storage = MemoryStorage::new();
+        for key in ["a", "b", "c"] {
+            seed(&storage, key, &[0_u8; 10]).await;
+        }
+        let service = service(Eviction::Lru).with_retention(retention(RetentionRuleConfig {
+            max_entries: Some(2),
+            ..Default::default()
+        }));
+        let mut capacity = Capacity {
+            total: 100,
+            used: 30,
+            min_free: 0,
+            max_size: 0,
+        };
+        let report = service.sweep(&storage, &mut capacity).await.expect("sweep");
+        assert_eq!(
+            report.evicted.len(),
+            1,
+            "the oldest of three goes: {report:?}"
+        );
+        assert_eq!(storage.list().await.expect("list").len(), 2);
     }
 
     #[tokio::test]

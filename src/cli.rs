@@ -237,6 +237,12 @@ pub enum CacheCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Preview the rows the configured retention rules would reclaim.
+    Retention {
+        /// Emit a JSON array instead of one line per candidate.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `cachette token <action>`.
@@ -449,6 +455,16 @@ mod tests {
                 storage: None,
                 namespace: None,
                 action: CacheCommand::List { json: true }
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["cachette", "cache", "retention", "--json"])
+                .unwrap()
+                .command,
+            Some(Command::Cache {
+                storage: None,
+                namespace: None,
+                action: CacheCommand::Retention { json: true }
             })
         );
         assert_eq!(

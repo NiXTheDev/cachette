@@ -73,7 +73,7 @@ struct Rule {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum Pattern {
+pub(crate) enum Pattern {
     /// No `*`: matches the namespace string byte-exactly.
     Exact,
     /// `<forge>|<tenant-glob>`: the forge half matched exactly.
@@ -235,7 +235,26 @@ fn parse_limit(key: &str, raw: &str) -> Result<u64, ConfigError> {
 }
 
 /// Validate and classify a rule key.
-fn parse_pattern(key: &str) -> Result<Pattern, ConfigError> {
+impl Pattern {
+    /// Whether a rule with this `key` and pattern applies to `namespace`.
+    #[must_use]
+    pub(crate) fn matches(&self, key: &str, namespace: &str) -> bool {
+        match self {
+            Self::Exact => key == namespace,
+            Self::Forge { forge, tenant: pat } => namespace
+                .split_once('|')
+                .is_some_and(|(actual, tenant)| actual == forge && glob_matches(pat, tenant)),
+            Self::Tenant(pat) => {
+                let tenant = namespace
+                    .split_once('|')
+                    .map_or(namespace, |(_forge, tenant)| tenant);
+                glob_matches(pat, tenant)
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_pattern(key: &str) -> Result<Pattern, ConfigError> {
     if key.trim().is_empty() || key.trim() != key {
         return Err(ConfigError::QuotaRuleKey {
             key: key.to_owned(),
