@@ -4,9 +4,11 @@ All notable changes to cachette are documented here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-15
+
 *Squash it, stash it, ship it to Madagascar!*
 
-Planned for 1.4, selected from `docs/` and the review notes:
+Selected from `docs/` and the review notes:
 
 - **Tenant-scoped payload layout.** `cachette state layout --confirm migrate-layout` moves blobs and staged parts into `<root>/tenants/<hash>-<label>/`, keeping chunks global for cross-tenant dedup. It writes a compressed, BLAKE3-verified snapshot of the old tree, verifies each copy, then flips the `meta.payload_layout` marker; a missing `tenants/` directory under that marker refuses boot.
 - **Credential hardening.** Dynamic bearer tokens move out of URLs into a JSON body or `X-Cachette-Token` header (the query form is deprecated); the store keeps BLAKE3 digests, expiry, scope, tenant and `last_used_at`, migrating old plaintext rows on open. `token list` shows masked digests and `token revoke --all` clears them. HMAC adds a bounded, in-memory replay guard and `auth.hmac_leeway_seconds` for configurable clock skew. Auth secrets already support `_file` paths; hot JWT rotation is still planned.
