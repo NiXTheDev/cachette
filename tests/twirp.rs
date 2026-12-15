@@ -44,6 +44,7 @@ fn state_with_mode(mode: AuthMode) -> AppState {
         mode,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![STATIC_TOKEN.to_owned()],
         cluster_enabled: false,
     });
@@ -61,6 +62,67 @@ fn state_with_storage(mode: AuthMode) -> AppState {
 
 fn create_body(key: &str, version: &str) -> String {
     format!(r#"{{"key":"{key}","version":"{version}"}}"#)
+}
+
+#[tokio::test]
+async fn strict_mode_refuses_non_twirp_routes_with_a_twirp_envelope() {
+    let mut state = state_with_storage(AuthMode::Bearer);
+    state.strict_twirp = true;
+    let router = routes::router(state);
+
+    let (status, body) = get(router.clone(), "/_apis/artifactcache/cache?keys=k").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "bad_route", "{body}");
+
+    // Ops endpoints stay available for monitoring.
+    let (status, _) = get(router.clone(), "/health").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn strict_mode_requires_the_exact_json_content_type() {
+    let mut state = state_with_storage(AuthMode::Bearer);
+    state.strict_twirp = true;
+    let router = routes::router(state);
+
+    let post = |content_type: Option<&str>| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(format!("{SERVICE}/{FIND}"))
+            .header("Authorization", format!("Bearer {STATIC_TOKEN}"));
+        if let Some(value) = content_type {
+            builder = builder.header("Content-Type", value);
+        }
+        builder.body(Body::from("{}")).expect("request")
+    };
+
+    for content_type in [
+        None,
+        Some("text/json"),
+        Some("application/json; charset=utf-8"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(post(content_type))
+            .await
+            .expect("router");
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{content_type:?}"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&bytes).expect("twirp error JSON");
+        assert_eq!(body["code"], "invalid_argument", "{body}");
+    }
+
+    let response = router
+        .oneshot(post(Some("application/json")))
+        .await
+        .expect("router");
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 /// Read a `GET` response from the router and return its status and JSON body.

@@ -310,6 +310,113 @@ async fn heartbeat_refreshes_stats_and_freshness_through_the_router() {
 }
 
 #[tokio::test]
+async fn binary_heartbeat_negotiates_and_updates_the_peer() {
+    use cachette::cluster::wire::{
+        BINARY_TRANSPORT, HeartbeatWire, TRANSPORT_HEADER, encode_heartbeat,
+    };
+
+    let state = router_with("FBBB", &[]);
+    state
+        .peer_table
+        .observe_discovered("node-b", "FBBB", "127.0.0.1:9001", 100);
+    let frame = HeartbeatWire {
+        protocol_version: cachette::cluster::PEER_PROTOCOL_VERSION,
+        node_id: Some(String::from("node-b")),
+        used_bytes: 17,
+        total_bytes: 100,
+        draining: false,
+        ts: unix_now(),
+        quota_rules: Vec::new(),
+        usage: Vec::new(),
+    };
+    let request = Request::builder()
+        .method("POST")
+        .uri("/_internal/peers/heartbeat")
+        .header("content-type", "application/octet-stream")
+        .header("x-cachette-peer-protocol", "3")
+        .header(TRANSPORT_HEADER, BINARY_TRANSPORT)
+        .body(Body::from(encode_heartbeat(&frame).expect("frame")))
+        .expect("request");
+    let response = routes::router(state.clone())
+        .oneshot(pinned(request, "FBBB"))
+        .await
+        .expect("binary heartbeat");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(TRANSPORT_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some(BINARY_TRANSPORT),
+        "server echoes the negotiated transport"
+    );
+    let peers = state.peer_table.snapshot();
+    assert_eq!(peers[0].used_bytes, 17, "binary frame updated the peer");
+}
+
+/// Many instances/namespaces used to blow the 4 KiB heartbeat body cap and
+/// silently drain the cluster. The 1 MiB ceiling plus the frame's record cap
+/// must accept a realistically large usage report.
+#[tokio::test]
+async fn binary_heartbeat_accepts_many_instance_usage_rows() {
+    use cachette::cluster::wire::{
+        BINARY_TRANSPORT, HeartbeatWire, TRANSPORT_HEADER, encode_heartbeat,
+    };
+
+    let state = router_with("FBBB", &[]);
+    state
+        .peer_table
+        .observe_discovered("node-b", "FBBB", "127.0.0.1:9001", 100);
+    let frame = HeartbeatWire {
+        protocol_version: cachette::cluster::PEER_PROTOCOL_VERSION,
+        node_id: Some(String::from("node-b")),
+        used_bytes: 1,
+        total_bytes: 100,
+        draining: false,
+        ts: unix_now(),
+        // 75 rows x ~6 KiB each puts the frame near (but under) the 1 MiB
+        // ceiling while staying well under the decoder's 4096-record cap.
+        quota_rules: (0..75)
+            .map(|i| {
+                (
+                    String::from("namespace"),
+                    format!("ci|team-{i}-{}", "x".repeat(6000)),
+                    1024,
+                )
+            })
+            .collect(),
+        usage: (0..75)
+            .map(|i| {
+                (
+                    format!("instance-{i}-{}", "y".repeat(6000)),
+                    format!("ci|team-{i}"),
+                    2048,
+                )
+            })
+            .collect(),
+    };
+    let encoded = encode_heartbeat(&frame).expect("frame");
+    assert!(
+        encoded.len() > 512 * 1024 && encoded.len() < 1024 * 1024,
+        "frame actually exercises the raised cap: {} bytes",
+        encoded.len()
+    );
+    let request = Request::builder()
+        .method("POST")
+        .uri("/_internal/peers/heartbeat")
+        .header("content-type", "application/octet-stream")
+        .header("x-cachette-peer-protocol", "3")
+        .header(TRANSPORT_HEADER, BINARY_TRANSPORT)
+        .body(Body::from(encoded))
+        .expect("request");
+    let response = routes::router(state)
+        .oneshot(pinned(request, "FBBB"))
+        .await
+        .expect("large heartbeat");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn heartbeat_advertises_draining_through_the_router() {
     // Plan task 47: a heartbeat body carrying `draining` flips the peer record,
     // so peers stop selecting it within one heartbeat.

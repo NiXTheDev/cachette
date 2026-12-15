@@ -264,9 +264,45 @@ pub async fn state_restore(archive: &Path, to: &Path, force: bool) -> Result<i32
     Ok(0)
 }
 
-pub async fn layout(_config: &Config, supplied: Option<&str>) -> Result<i32, Box<dyn Error>> {
+pub async fn layout(config: &Config, supplied: Option<&str>) -> Result<i32, Box<dyn Error>> {
     confirm("migrate-layout", supplied)?;
-    Err("payload layout migration is not implemented in this build".into())
+    let instances: Vec<_> = if config.storage.instances.is_empty() {
+        vec![crate::config::StorageInstanceConfig::default()]
+    } else {
+        config.storage.instances.clone()
+    };
+    let mut storages = Vec::new();
+    for instance in &instances {
+        let blob = crate::storage::blob::from_config(instance)?;
+        let storage = crate::storage::fs::FsStorage::open_instance_with_store(
+            &instance.path,
+            &config.data_path,
+            None,
+            blob,
+            instance.name.clone(),
+        )?;
+        storages.push(storage);
+    }
+    let mut blobs = 0;
+    let mut parts = 0;
+    for storage in &storages {
+        let result = storage.convert_payload_layout()?;
+        println!(
+            "instance {}: converted {} blobs, {} parts; snapshot {}",
+            storage.instance_name(),
+            result.blobs,
+            result.parts,
+            result.snapshot.display()
+        );
+        blobs += result.blobs;
+        parts += result.parts;
+    }
+    // One marker flip for the shared control DB, only after every root is done.
+    storages[0].finish_layout_conversion()?;
+    println!(
+        "payload layout is now tenant-scoped ({blobs} blobs, {parts} parts); restart the server"
+    );
+    Ok(0)
 }
 
 pub async fn retag(

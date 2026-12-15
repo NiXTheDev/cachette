@@ -28,7 +28,7 @@ A small, self-contained GitHub Actions **cache server**: one static binary that 
 - **Backend capabilities.** `StorageBackend::capabilities()` drives validation instead of switching on `type`. CDC stays on `fs`/mount instances; remote whole-blob stores use a sparse local read-through cache. S3 and Azure sign requests in-process, copyparty speaks native up2k, and SFTP can pin its host key with `known_hosts_file`. HTTPS endpoints require an explicit `ca_pem`.
 - **Per-forge auth.** `[auth.forge."<label>"]` carries HMAC, runtime-token and OIDC settings together, so `auth.mode = "merge"` stays valid next to the tenant-yielding planes. Legacy auth tables keep working with a boot-time deprecation warning.
 - **Cluster quota consensus.** Quota rules and per-instance usage ride on heartbeats; local rules win, otherwise a plurality vote per target supplies the fallback (at least two agreeing peers). An instance-scoped rule with consensus becomes a soft cluster budget: summed peer usage, with a freshness window and growth margin, clamps the window a tenant sees and can refuse owner-side reserves. Local namespace quotas stay authoritative; gossip lag can still allow a small overshoot.
-- **Offline migration.** `doctor --migrate-config` plans or writes a v1.3 config and `doctor --migrate` moves state with verified BLAKE3 snapshots. `state restore/retag/delete-source` are separate explicit commands with typed confirmations. A legacy config still boots unchanged.
+- **Offline migration.** `doctor --migrate-config` plans or writes a v1.3 config and `doctor --migrate` moves state with verified BLAKE3 snapshots. `state restore/retag/delete-source` are separate explicit commands with typed confirmations. `state layout` converts the hashed payload tree to tenant-scoped blob/part directories with a compressed, BLAKE3-verified snapshot. A legacy config still boots unchanged.
 - **Rich cluster status.** `cachette cluster status` renders duf-style tables for peers and per-instance usage with themes (`--theme`), multi-column sort (`--sort`) and per-instance dedup figures.
 
 ## Quickstart
@@ -70,7 +70,7 @@ A small, self-contained GitHub Actions **cache server**: one static binary that 
 
    ```bash
    curl http://127.0.0.1:8080/health
-   # {"version":"1.3.0","node_id":"<64-hex fingerprint>"}
+   # {"version":"1.4.0","node_id":"<64-hex fingerprint>"}
    ```
 
    `GET /metrics` on the same listener returns the Prometheus text-format counters (`requests_total{route,code}`, `bytes_in`, `bytes_out`, `evictions_total`, `reservations_active`, `storage_used_bytes`):
@@ -103,30 +103,100 @@ If no default file is present, cachette starts on the built-in defaults (and sti
 
 Compact view; [docs/configuration.md](docs/configuration.md) has the full reference, valid-value notes, and examples.
 
-| Section | Key | Value | Default |
+<!-- config-table:start -->
+| Section | Key | Notes | Default |
 |---|---|---|---|
-| `server` | `listen` | `host:port` (IPv6 as `[::1]:8080`) | `0.0.0.0:8080` |
-| `server` | `data_path` | DB/identity directory, or a `.db` file | config file's parent |
-| `server` | `external_url` | absolute URL advertised to clients | derived from `listen` as `http://<host>:<port>` (wildcard host becomes loopback) |
-| `server` | `max_size`, `eviction`, `key_case` | capacity ceiling, `lru`/`oldest`/`none`, `lower`/`preserve` | `0`, `lru`, `preserve` |
-| `server` | `reservation_ttl_seconds`, `max_chunk_bytes`, `drain_grace_seconds` | seconds / bytes / seconds | `3600`, `67108864`, `30` |
-| `server` | `tls_cert`, `tls_key` | PEM paths, set together | unset (listener is plain HTTP) |
-| `storage.fs` | `path`, `min_free` | blob root; fraction, percent or bytesize | `/var/lib/cachette`, `0.2` |
-| `storage.cdc` | `enabled`, `avg_chunk_bytes`, `backfill`, `backfill_delay_ms` | CDC on/off, target size, convergence, pace | `false`, `131072`, `true`, `100` |
-| `storage.routes` | namespace pattern -> instance | exact, longest glob, `*`, then default | `{}` |
-| `storage.instances` | `name`, `type`, `path` (plus backend fields) | repeated instance table | one `default` `fs` instance |
-| `quota` | `scope`, `target`, `limit` | repeated rule: `namespace`/`instance`, glob, bytesize | unset |
-| `auth` | `mode` | `hmac`, `bearer`, `merge` | `merge` |
-| `auth` | `secret`, `secret_file` | 16+ character HMAC key, or file path; exclusive | unset |
-| `auth` | `tokens` | list of static bearer tokens | `[]` |
-| `auth` | `hmac_max_age_seconds`, `signed_url_ttl_seconds` | seconds (`0` disables staleness) | `600`, `900` |
-| `auth` | `jwt_secret`, `jwt_secret_file`, `jwt_ttl_seconds` | Twirp HS256 key (or file; exclusive) and TTL | falls back to `auth.secret`, `300` |
-| `auth.forge."<label>"` | `hmac_secret`/`hmac_secret_file`, `runtime_secret`, `oidc_*` | all planes for one forge in one block | unset |
-| `cluster` | `enabled`, `node_id`, `listen`, `advertise_addr` | standalone flag, label, mTLS peer listener, dial address | `false`, unset, `0.0.0.0:8081`, `cluster.listen` |
-| `cluster` | `mdns`, `seeds`, `seed_fingerprints`, `tiebreak` | discovery, pins, placement tie-break | `true`, `[]`, `{}`, `random` |
-| `cluster` | `cert_path`, `heartbeat_interval_seconds`, `peer_timeout_seconds` | identity dir, cadence, staleness | `<storage.fs.path>/identity`, `5`, `15` |
-| `log` | `level`, `format`, `file` | `info`, `text`, optional log path | `info`, `text`, unset |
-
+| `server` | `data_path` | directory -> <dir>/cachette.db, or a .db file path | `"/etc/cachette"` |
+| `server` | `listen` | runner-facing listener (host:port) | `"0.0.0.0:8080"` |
+| `server` | `external_url` | runner-visible base URL | `"http://127.0.0.1:8080"` |
+| `server` | `trusted_proxies` | proxy IPs / CIDRs whose forwarded headers are trusted | `[]` |
+| `server` | `strict_twirp` | serve only Twirp routes; require exact JSON content type | `false` |
+| `server` | `rate_limit_mode` | off \| proxy \| cachette | `"proxy"` |
+| `server` | `rate_limit_per_minute` | per-IP budget when mode = cachette | `300` |
+| `server` | `max_concurrent_upload_bytes` | whole chunks buffered at once across relay uploads; 0 = unlimited | `268435456` |
+| `server` | `max_size` | 0 = use disk total; accepts bytesizes like "32GiB" | `0` |
+| `server` | `eviction` | lru \| oldest \| none | `"lru"` |
+| `server` | `key_case` | preserve \| lower | `"preserve"` |
+| `server` | `reservation_ttl` | reservation lease (slides on each chunk) | `3600` |
+| `server` | `reservation_max_lifetime` | absolute reservation lease cap | `86400` |
+| `server` | `verify_digest_on_read` | verify full downloads against the stored digest | `false` |
+| `server` | `max_chunk_bytes` | largest single upload chunk | `67108864` |
+| `server` | `drain_grace` | graceful-shutdown window | `30` |
+| `server` | `tls_cert` | TLS cert (must be set with tls_key) | `"/etc/cachette/tls.crt"` |
+| `server` | `tls_key` | TLS key | `"/etc/cachette/tls.key"` |
+| `server` | `level` | log level | `"info"` |
+| `server` | `format` | text \| json | `"text"` |
+| `auth` | `mode` | hmac \| bearer \| merge | `"merge"` |
+| `auth` | `secret` | HMAC key (minimum 16 characters); exclusive with secret_file | `"CHANGE_ME_MIN_16_CHARS"` |
+| `auth` | `secret_file` | read HMAC key from a file instead of secret (xor) | `"/etc/cachette/hmac.secret"` |
+| `auth` | `tokens` | static bearer tokens | `[]` |
+| `auth` | `hmac_max_age` | 0 disables the staleness check | `600` |
+| `auth` | `hmac_leeway` | future clock-skew tolerance for HMAC timestamps | `5` |
+| `auth` | `signed_url_ttl` | v1/v2 capability URL lifetime | `900` |
+| `auth` | `jwt_secret` | falls back to [auth] secret; exclusive with jwt_secret_file | `"CHANGE_ME_MIN_16_CHARS"` |
+| `auth` | `jwt_secret_file` | read Twirp JWT key from a file instead of jwt_secret (xor) | `"/etc/cachette/jwt.secret"` |
+| `auth` | `jwt_ttl` | Twirp v2 JWT lifetime | `300` |
+| `auth` | `oidc_jwks_refresh` | JWKS prefetch interval | `1800` |
+| `auth` | `oidc_jwks_max_keys` | cached-key cap | `32` |
+| `auth` | `oidc_jwks_ca_pem` | default JWKS trust roots | `"/etc/ssl/certs/ca-certificates.crt"` |
+| `auth.forge."<forge>"` | `hmac_secret` | runner cache.secret; yields forge + signed repo tenant; exclusive with hmac_secret_file | `"CHANGE_ME_MIN_16_CHARS"` |
+| `auth.forge."<forge>"` | `hmac_secret_file` | read this forge's HMAC key from a file instead of hmac_secret (xor) | `"/etc/cachette/forge-hmac.secret"` |
+| `auth.forge."<forge>"` | `runtime_secret` | file holding the forge's token signing secret | `"/etc/cachette/forge-token.secret"` |
+| `auth.forge."<forge>"` | `runtime_tenant_claim` | where the runtime token carries the tenant | `"oidc_extra.repository"` |
+| `auth.forge."<forge>"` | `oidc_issuer` | exact iss claim for this forge | `"https://idp.example.org/realms/ci"` |
+| `auth.forge."<forge>"` | `oidc_audiences` | accepted aud values | `["cachette"]` |
+| `auth.forge."<forge>"` | `oidc_jwks_url` | explicit JWKS endpoint | `"https://idp.example.org/realms/ci/protocol/openid-connect/certs"` |
+| `auth.forge."<forge>"` | `oidc_tenant_claim` | claim whose value becomes the tenant | `"repository"` |
+| `auth.forge."<forge>"` | `oidc_require` | claim pins | `{ "groups" = "ci" }` |
+| `auth.forge."<forge>"` | `oidc_leeway` | clock skew | `30` |
+| `storage.fs` | `path` | legacy local root; also the default control-DB directory | `"/var/lib/cachette"` |
+| `storage.fs` | `min_free` | default free-space floor for all instances | `0.2` |
+| `storage` | `routes` | resolved namespace -> instance; see [storage.routes] | `{}` |
+| `storage.cdc` | `enabled` | content-defined chunking | `false` |
+| `storage.cdc` | `avg_chunk_bytes` | target mean chunk size | `131072` |
+| `storage.cdc` | `backfill` | convert existing whole entries | `true` |
+| `storage.cdc` | `backfill_delay_ms` | pace between conversions | `100` |
+| `storage.retention.default` | `max_age` | evict when last read is older than this | `"7d"` |
+| `storage.retention.default` | `max_entries` | keep only the newest N entries per namespace | `1000` |
+| `storage.retention.default` | `min_hits` | evict entries with fewer reads | `1` |
+| `storage.instances` | `name` | routing target; repeat this block for more instances | `"default"` |
+| `storage.instances` | `type` | fs \| s3 \| webdav \| copyparty \| azure \| ftp \| sftp | `"fs"` |
+| `storage.instances` | `path` | local root (also the mount point for mounted SMB/NFS/WebDAV) | `"/var/lib/cachette"` |
+| `storage.instances` | `mount_url` | documentation only: what is mounted at path | `"//nas.example.org/cache"` |
+| `storage.instances` | `compression` | none \| zstd \| gzip for local fs whole blobs | `"none"` |
+| `storage.instances` | `bucket` | required for type = "s3" | `"cachette"` |
+| `storage.instances` | `region` | S3 region | `"us-east-1"` |
+| `storage.instances` | `endpoint` | custom S3 endpoint (path-style addressing) | `"https://minio.example.org:9000"` |
+| `storage.instances` | `url` | endpoint for webdav/copyparty/ftp/sftp instances | `"https://copyparty.example.org/cachette/"` |
+| `storage.instances` | `prefix` | key prefix inside the remote store | `"blobs"` |
+| `storage.instances` | `username` | remote username / basic auth | `"cachette"` |
+| `storage.instances` | `password_file` | file holding the remote password or copyparty PW header | `"/etc/cachette/remote.password"` |
+| `storage.instances` | `ca_pem` | trust roots; required whenever the endpoint is https | `"/etc/ssl/certs/ca-certificates.crt"` |
+| `storage.instances` | `access_key` | S3 access key fallback (AWS_ACCESS_KEY_ID wins) | `"CHANGE_ME"` |
+| `storage.instances` | `secret_key` | S3 secret key fallback (AWS_SECRET_ACCESS_KEY wins) | `"CHANGE_ME"` |
+| `storage.instances` | `wsalt` | copyparty file-ID salt (must match server --wsalt) | `"hunter2"` |
+| `storage.instances` | `account` | Azure storage account (env AZURE_STORAGE_ACCOUNT wins) | `"cachetteaccount"` |
+| `storage.instances` | `container` | Azure blob container | `"cachette"` |
+| `storage.instances` | `private_key_file` | SSH key for type = "sftp" (agent/key auth only) | `"/etc/cachette/id_sftp"` |
+| `storage.instances` | `known_hosts_file` | pin the SFTP host key; native client trusts any key without it | `"/etc/cachette/sftp_known_hosts"` |
+| `storage.instances` | `cdc` | override the global [storage.cdc] enabled for this instance | `true` |
+| `storage.instances` | `avg_chunk_bytes` | per-instance CDC target chunk size | `131072` |
+| `quota` | `scope` | namespace \| instance | `"namespace"` |
+| `quota` | `target` | exact name or glob | `"*"` |
+| `quota` | `limit` | positive bytesize | `"20GiB"` |
+| `cluster` | `enabled` | peer-to-peer clustering | `false` |
+| `cluster` | `listen` | always-mTLS peer listener | `"0.0.0.0:8081"` |
+| `cluster` | `advertise_addr` | peer-facing address | `"0.0.0.0:8081"` |
+| `cluster` | `node_id` | override the fingerprint node id | `"node-a"` |
+| `cluster` | `mdns` | mDNS discovery | `true` |
+| `cluster` | `seeds` | static peer addresses | `[]` |
+| `cluster` | `seed_fingerprints` | static peer pin map | `{}` |
+| `cluster` | `tiebreak` | placement tie-break | `"random"` |
+| `cluster` | `heartbeat_interval` | heartbeat cadence | `5` |
+| `cluster` | `peer_timeout` | peer staleness window | `15` |
+| `cluster` | `cert_path` | identity key/cert directory | `"/etc/cachette/identity"` |
+| `log` | `file` | log file (stdout when unset) | `"/var/log/cachette.log"` |
+<!-- config-table:end -->
 ### Environment overrides
 
 Every key can be set or overridden by an environment variable; environment values win over the file. The convention is `CACHETTE__SECTION__KEY` (double underscore between segments), and names are case-insensitive:
@@ -146,7 +216,7 @@ export CACHETTE__AUTH__SECRET="change-me-to-16-plus-chars"
 
 ### Live reload
 
-`cachette serve` re-reads the config file on `SIGHUP` (Unix) without dropping connections. Reloadable: the `[auth]` policy and forge blocks, the `[server]` admission knobs (`max_size`, `eviction`, `key_case`, `reservation_ttl_seconds`, `max_chunk_bytes`, `drain_grace_seconds`), `[storage.routes]`, `[[quota]]` rules, and `[log] level`. Boot-only: the listener, data directory and instance set, cluster wiring, and the boot-installed OIDC and runtime verifiers (a changed verifier section warns until restart). A malformed file is rejected and the previous config stays in effect. See [docs/configuration.md](docs/configuration.md#live-reload).
+`cachette serve` re-reads the config file on `SIGHUP` (Unix) without dropping connections. Reloadable: the `[auth]` policy and forge blocks, the `[server]` admission knobs (`max_size`, `eviction`, `key_case`, `reservation_ttl`, `reservation_max_lifetime`, `max_chunk_bytes`, `drain_grace`), `[storage.routes]`, `[[quota]]` rules, and `[log] level`. Boot-only: the listener, data directory and instance set, cluster wiring, and the boot-installed OIDC and runtime verifiers (a changed verifier section warns until restart). A malformed file is rejected and the previous config stays in effect. See [docs/configuration.md](docs/configuration.md#live-reload).
 
 ## CLI usage
 
@@ -164,11 +234,14 @@ Commands:
   token mint
     hmac              Print a Forgejo artifactcache HMAC token for the secret
     buildx-jwt        Print a JWT to use with buildx cache exports
+  token list          List dynamic bearer tokens (digests masked)
+  token revoke        Revoke one token, or --all
   cluster status      Print duf-style peer + per-instance tables from a running server
   cluster peer list   Inspect the live peer table (--watch[=INTERVAL])
   cluster peer add/remove/edit
                       Mutate the live peer table through the admin endpoint
   state migrate/restore/retag/delete-source
+  state layout      Convert the hashed payload tree to tenant-scoped directories
                       Offline state migration with typed confirmations
   config example      Print the generated example config (secrets masked)
 
@@ -189,7 +262,7 @@ Options:
 - `cachette token mint --scope read|write [--repo owner/repo] [--run N]` prints the `Forgejo-Cache-*` header values for the configured `auth.secret`, so an operator never hand-rolls the HMAC.
 - `cachette cluster status [--sort <keys>] [--theme <name>]` reads the live member table from a running server over a loopback admin endpoint. It renders duf-style peer and per-instance tables; `--sort node,-used` orders one or more columns and `--theme auto|none|dark|light|ansi` picks the palette (`auto` follows the terminal and `NO_COLOR`). The `cluster peer` and `cluster status` subcommands are the ones that need a live server.
 - `verify`, `cache`, and `gc` take an exclusive lock on the data directory and refuse with a clear message while a server (or another ops command) holds it. `doctor` and `token mint` never touch the data directory and do not lock.
-- `cachette --version` prints `cachette 1.3.0`.
+- `cachette --version` prints `cachette 1.4.0`.
 - A configuration error exits with status `2`.
 
 ## Authentication
@@ -217,9 +290,10 @@ Notes:
 
 A signed URL carries `?id=<id>&exp=<unix>&mac=<hex>`, where `mac = HMAC-SHA256(auth.secret, "{path}|{id}|{exp}")` (with `|{ns}` appended when a tenant namespace is bound). The resource path is bound into the MAC, so any change to the path, id, or expiry fails with `403 {"error":"invalid or expired url"}`. The optional `ns` parameter is MAC-bound too: stripping or swapping it is a mismatch, while URLs minted before namespaces (no `ns`) still resolve to the legacy namespace.
 
-- Two TTL knobs govern validity: `v1.signed_url_ttl_seconds` (default `900`) covers both the v1 `archiveLocation` and the v2 capability URLs; `v2.jwt_ttl_seconds` (default `300`) covers the Twirp JWT.
+- Two TTL knobs govern validity: `v1.signed_url_ttl` (default `900`) covers both the v1 `archiveLocation` and the v2 capability URLs; `v2.jwt_ttl` (default `300`) covers the Twirp JWT.
 - Expiry is checked when the request starts; a transfer already in progress runs to completion.
-- To revoke outstanding URLs and JWTs, rotate `auth.secret` (and `v2.jwt_secret` if you set one separately). Static bearer tokens in `[auth] tokens` are unaffected unless you also change the list; a token only signed by the old secret stops verifying with the rotation.
+- `POST /_internal/urls/revoke` (admin auth) revokes one URL by its `{"path","id","exp","namespace"}` triple without rotating the secret; the set is bounded and process-local, with each URL's TTL as the backstop.
+- To revoke outstanding URLs and JWTs wholesale, rotate `auth.secret` (and `v2.jwt_secret` if you set one separately). Static bearer tokens in `[auth] tokens` are unaffected unless you also change the list.
 
 Keep the TTL short and rotate the secret if a URL leaks.
 
@@ -249,7 +323,7 @@ Set `[cluster] enabled = true`, list peers in `seeds`, and pin their fingerprint
 
 ### CI & releases
 
-Three Forgejo workflows (`.forgejo/workflows/`) take a commit from lint to published artifact. `push-checks.yml` (every branch push) and `pr-checks.yml` (pull requests to `release`) run the same gates: rustfmt/clippy, the workspace tests including the v1 + v2 real-client round-trips (`node`/`npm`/`go` must be present or the job fails), the example-config/compose lint, and the multi-node cluster suites - followed by the docker job: a registry-published multi-arch image (`linux/amd64` + `linux/arm64`) on EVERY branch push - `release` carries the bare-semver tags `1.3.0`/`1.3`/`1` + `latest` + `release` read from `Cargo.toml`, other branches carry the regexY-style dev scheme (`dev`/`latest`/`<version>-dev` + truncations, with `latest` tracking dev between releases), and PR runs publish a flyweight `pr-<number>` tag. Both legs share a buildkit layer cache served by cachette itself (docker buildx `type=gha` against the `acc.nixthedev.ru` cache; an unset `CACHETTE_BUILDX_JWT` only means cache misses, never failures). The `actions/cache@v6` steps (rustup toolchains, the cargo registry/target cache, the xwin SDK) ride a cachette-served cache endpoint as well. `release.yml` runs on `v*` tags and on pushes to the `release` branch: it cross-compiles the eight targets (linux gnu+musl, windows gnu/msvc/gnullvm; amd64+arm64), writes `SHA256SUMS`, and attaches the binaries + checksums to a release tagged `v<version>` - the pushed tag on a tag build, or `Cargo.toml`'s package version on a `release`-branch build. Merging a `feat/*` pull request into `release` therefore fires both pipelines at once: the image publish and the release cut.
+Three Forgejo workflows (`.forgejo/workflows/`) take a commit from lint to published artifact. `push-checks.yml` (every branch push) and `pr-checks.yml` (pull requests to `release`) run the same gates: rustfmt/clippy, the workspace tests including the v1 + v2 real-client round-trips (`node`/`npm`/`go` must be present or the job fails), the example-config/compose lint, and the multi-node cluster suites - followed by the docker job: a registry-published multi-arch image (`linux/amd64` + `linux/arm64`) on EVERY branch push - `release` carries the bare-semver tags `1.4.0`/`1.4`/`1` + `latest` + `release` read from `Cargo.toml`, other branches carry the regexY-style dev scheme (`dev`/`latest`/`<version>-dev` + truncations, with `latest` tracking dev between releases), and PR runs publish a flyweight `pr-<number>` tag. Both legs share a buildkit layer cache served by cachette itself (docker buildx `type=gha` against the `acc.nixthedev.ru` cache; an unset `CACHETTE_BUILDX_JWT` only means cache misses, never failures). The `actions/cache@v6` steps (rustup toolchains, the cargo registry/target cache, the xwin SDK) ride a cachette-served cache endpoint as well. `release.yml` runs on `v*` tags and on pushes to the `release` branch: it cross-compiles the eight targets (linux gnu+musl, windows gnu/msvc/gnullvm; amd64+arm64), writes `SHA256SUMS`, and attaches the binaries + checksums to a release tagged `v<version>` - the pushed tag on a tag build, or `Cargo.toml`'s package version on a `release`-branch build. Merging a `feat/*` pull request into `release` therefore fires both pipelines at once: the image publish and the release cut.
 
 ## Not in this release
 

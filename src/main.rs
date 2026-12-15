@@ -169,6 +169,14 @@ async fn serve(config: Config, cli: Cli) -> Result<(), Box<dyn Error>> {
     // §5): parsed once at boot, like the namespace mapping; validation has
     // already proven the table parses, so this cannot fail late.
     state.set_quotas(config::runtime_quotas(&config)?);
+    state.set_retention(config::runtime_retention(&config)?);
+    state.set_rate_limit(&config);
+    state.set_upload_budget(&config);
+    state.strict_twirp = config.server.strict_twirp;
+    state.trusted_proxies = Arc::new(
+        cachette::proxy::ProxyAllowlist::parse_all(&config.server.trusted_proxies)
+            .unwrap_or_default(),
+    );
     // OIDC bearer verification (v1.1 workstream A): when `[auth.oidc]`
     // enabled, build the JWKS cache + verifier and hang them on the state.
     // A failure is boot-fatal; a disabled/absent table is a silent no-op, so
@@ -221,13 +229,21 @@ async fn serve(config: Config, cli: Cli) -> Result<(), Box<dyn Error>> {
     let mut default_fs: Option<Arc<FsStorage>> = None;
     for instance in &config.storage.instances {
         let blob = cachette::storage::blob::from_config(instance)?;
-        let fs = Arc::new(FsStorage::open_instance_with_store(
-            &instance.path,
-            &config.data_path,
-            cdc_for(instance),
-            blob,
-            instance.name.clone(),
-        )?);
+        let compression = instance
+            .compression
+            .as_deref()
+            .and_then(cachette::storage::codec::Compression::parse)
+            .unwrap_or_default();
+        let fs = Arc::new(
+            FsStorage::open_instance_with_store(
+                &instance.path,
+                &config.data_path,
+                cdc_for(instance),
+                blob,
+                instance.name.clone(),
+            )?
+            .with_compression(compression),
+        );
         if instance.name == "default" {
             default_fs = Some(fs.clone());
         }
@@ -431,7 +447,8 @@ async fn serve(config: Config, cli: Cli) -> Result<(), Box<dyn Error>> {
         Arc::new(LeaseSet::new(DEFAULT_BORROW_TTL)),
     )
     .with_metrics(state.metrics.clone())
-    .with_quotas(Arc::clone(&state.quotas));
+    .with_quotas(Arc::clone(&state.quotas))
+    .with_retention(Arc::clone(&state.retention));
     let mut eviction_targets: Vec<(Arc<FsStorage>, config::MinFree, String, std::path::PathBuf)> =
         fs_backends
             .iter()
@@ -472,7 +489,10 @@ async fn serve(config: Config, cli: Cli) -> Result<(), Box<dyn Error>> {
             let mut all_ok = true;
             for (eviction_storage, eviction_min_free, instance_name, root) in &eviction_targets {
                 let used = match eviction_storage.instance_used_bytes().await {
-                    Ok(used) => used,
+                    Ok(used) => {
+                        eviction_metrics.set_instance_used(instance_name, used);
+                        used
+                    }
                     Err(err) => {
                         eviction_storage_ok.store(false, std::sync::atomic::Ordering::Relaxed);
                         tracing::warn!(error = %err, "periodic eviction: usage accounting failed");

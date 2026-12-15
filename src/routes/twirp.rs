@@ -105,7 +105,7 @@ pub async fn dispatch(
             .into_twirp_response();
     };
     let namespace = state.resolve_namespace(namespace);
-    if !accepts_json(&headers) {
+    if !accepts_json(&headers, state.strict_twirp) {
         return ApiError::BadRequest(String::from(
             "unsupported content type; use application/json",
         ))
@@ -790,14 +790,18 @@ async fn authorized(state: &AppState, headers: &HeaderMap) -> Option<Namespace> 
 }
 
 /// `true` when the request declares a JSON content type (or none at all, which
-/// Twirp clients omit). `text/json` is accepted alongside `application/json`.
-fn accepts_json(headers: &HeaderMap) -> bool {
+/// Twirp clients omit). `text/json` is accepted alongside `application/json`
+/// unless strict mode is on, which requires the exact canonical media type.
+fn accepts_json(headers: &HeaderMap, strict: bool) -> bool {
     let Some(raw) = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
     else {
-        return true;
+        return !strict;
     };
+    if strict {
+        return raw.trim().eq_ignore_ascii_case("application/json");
+    }
     let mime = raw.split(';').next().unwrap_or_default().trim();
     mime.eq_ignore_ascii_case("application/json") || mime.eq_ignore_ascii_case("text/json")
 }

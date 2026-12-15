@@ -82,7 +82,7 @@ docker buildx build \
 cachette accepts a bearer token three ways:
 
 - a **static** token: any string listed in `[auth] tokens`; or
-- a **dynamic** token: registered at runtime with `POST /_internal/register?token=<token>` and removed with `POST /_internal/revoke?token=<token>`; or
+- a **dynamic** token: registered at runtime with `POST /_internal/register` and removed with `POST /_internal/revoke`. Send the token in a JSON body (`{"token":"..."}`) or the `X-Cachette-Token` header; the old `?token=` query form still works but is deprecated because it exposes the secret in access logs. `{"all":true}` on revoke removes every token, and `GET /_internal/tokens` lists masked digests; or
 - a **verified** token: a JWT whose HS256 signature verifies against `[auth].secret`. The server holds the very key the token was signed with, so the signature alone authorizes both the v1 routes and the Twirp API (`bearer`/`merge` modes; `hmac` mode never looks at bearer tokens). `[auth] tokens` listing is only needed for a token signed with some other secret.
 
 Why the minted JWT still has a years-long `exp` instead of a per-run mint: the *client* (buildx / go-actions-cache) enforces `exp` locally and refuses anything but this exact claim shape, Forgejo Actions does not hand jobs OIDC `id_token`s, and a per-run mint through `/_internal/register` would need an admin credential inside the job — only relocating the secret. One minted JWT, exported once, is the deliberate shape; docs/oidc.md weighs the OIDC alternative.
@@ -120,4 +120,4 @@ secret = "change-me-to-16-plus-chars"
 
 ## Capability URLs
 
-Both protocols hand the client a signed URL (`?id&exp&mac`) for the actual upload or download bytes rather than authorizing those routes with a bearer token. The URL is short-lived; see the capability-URL note in the README and [tls.md](tls.md) for the TTL knobs and revocation. </content> </invoke>
+Both protocols hand the client a signed URL (`?id&exp&mac`) for the actual upload or download bytes rather than authorizing those routes with a bearer token. The URL is short-lived. To invalidate one outstanding URL without rotating the secret (which would revoke every URL), an admin can `POST /_internal/urls/revoke` with `{"path":"<resource>","id":"<id>","exp":<unix>}`; the triple is the one the MAC was minted over. The revocation set is bounded and process-local, so a restart clears it and each URL's own TTL remains the backstop. </content> </invoke>

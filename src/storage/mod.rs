@@ -36,6 +36,7 @@ use crate::config::KeyCase;
 pub mod azure;
 pub mod blob;
 pub mod cdc;
+pub mod codec;
 pub mod copyparty;
 pub mod digest;
 pub mod eviction;
@@ -65,6 +66,8 @@ pub struct EntryStat {
     pub created_at: u64,
     /// Unix seconds of the last ranged read (LRU input, plan task 11).
     pub accessed_at: u64,
+    /// Number of reads since publish (v1.4 retention `min_hits` input).
+    pub hits: u64,
 }
 
 /// Entry row shared by the FS backend and its metadata index (plan task 9
@@ -307,6 +310,43 @@ pub trait StorageBackend: Send + Sync {
     /// Metadata for every finalized entry, sorted by key.
     fn list<'a>(&'a self) -> BoxFuture<'a, io::Result<Vec<EntryStat>>>;
 
+    /// Stored content digest of a finalized entry (`blake3-256` truncated to
+    /// 16 bytes, lowercase hex), when the backend records one. Used by the
+    /// opt-in read-time verification; `None` leaves the read path unchanged.
+    fn entry_digest<'a>(&'a self, key: &'a str) -> BoxFuture<'a, io::Result<Option<String>>> {
+        Box::pin(async move {
+            let _ = key;
+            Ok(None)
+        })
+    }
+
+    /// Ordered exact-then-prefix lookup over finalized entries. The default
+    /// implementation filters the full [`Self::list`] in memory; backends with
+    /// an indexed metadata store override it so a `find` never loads the whole
+    /// index. Semantics are exactly [`lookup`].
+    fn lookup_entry<'a>(
+        &'a self,
+        keys: &'a [String],
+        version: &'a str,
+        key_case: KeyCase,
+    ) -> BoxFuture<'a, io::Result<Option<Entry>>> {
+        Box::pin(async move {
+            let finalized = self.list().await?;
+            let candidates: Vec<Entry> = finalized
+                .into_iter()
+                .map(|stat| Entry {
+                    key: stat.key,
+                    version: version.to_owned(),
+                    size: stat.size,
+                    created_at: stat.created_at,
+                    accessed_at: stat.accessed_at,
+                    complete: true,
+                })
+                .collect();
+            Ok(lookup(&candidates, keys, &Version::from(version), key_case).cloned())
+        })
+    }
+
     /// Make staged data for `key` visible (atomic-commit seam). Idempotent
     /// when the key is already visible and nothing new is staged;
     /// `Err(NotFound)` when there is neither staged nor visible data.
@@ -357,6 +397,38 @@ pub trait StorageBackend: Send + Sync {
         key: &'a str,
         now_unix: u64,
     ) -> BoxFuture<'a, io::Result<bool>>;
+
+    /// Cache id of an OPEN, unexpired reservation for artifact `key` and
+    /// protocol `version`, newest first. A re-reserve returns this id so the
+    /// client resumes the same upload with its staged chunks instead of
+    /// overwriting them. Backends without a reservation index report `None`.
+    fn open_reservation<'a>(
+        &'a self,
+        key: &'a str,
+        version: &'a str,
+        now_unix: u64,
+    ) -> BoxFuture<'a, io::Result<Option<String>>> {
+        Box::pin(async move {
+            let _ = (key, version, now_unix);
+            Ok(None)
+        })
+    }
+
+    /// Slide an open reservation's lease to `expires_at`, never past
+    /// `created_at + cap_seconds`. `Err(NotFound)` when the reservation is
+    /// unknown, complete, or already expired. Backends without leases accept
+    /// the refresh as a no-op.
+    fn refresh_reservation<'a>(
+        &'a self,
+        cache_id: &'a str,
+        expires_at: u64,
+        cap_seconds: u64,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let _ = (cache_id, expires_at, cap_seconds);
+            Ok(())
+        })
+    }
 
     /// Stage one chunk of a chunked upload under the reservation `key`
     /// (plan task 20), addressing part files as `parts/{key}/{start}.part`.
@@ -502,6 +574,8 @@ impl MemoryState {
 #[derive(Debug)]
 struct Reservation {
     key: String,
+    version: String,
+    created_at: u64,
     expires_at: u64,
 }
 
@@ -523,6 +597,7 @@ struct Visible {
     data: Vec<u8>,
     created_at: u64,
     accessed_at: u64,
+    hits: u64,
 }
 
 impl MemoryStorage {
@@ -594,6 +669,7 @@ impl StorageBackend for MemoryStorage {
             let end = range.end.min(size);
             let bytes = entry.data[range.start as usize..end as usize].to_vec();
             entry.accessed_at = unix_now();
+            entry.hits += 1;
             let stream: ByteStream<'a> = Box::pin(std::io::Cursor::new(bytes));
             Ok(stream)
         })
@@ -624,6 +700,7 @@ impl StorageBackend for MemoryStorage {
                     size: entry.data.len() as u64,
                     created_at: entry.created_at,
                     accessed_at: entry.accessed_at,
+                    hits: entry.hits,
                 }))
         })
     }
@@ -640,6 +717,7 @@ impl StorageBackend for MemoryStorage {
                     size: entry.data.len() as u64,
                     created_at: entry.created_at,
                     accessed_at: entry.accessed_at,
+                    hits: entry.hits,
                 })
                 .collect();
             entries.sort_by(|a, b| a.key.cmp(&b.key));
@@ -661,6 +739,7 @@ impl StorageBackend for MemoryStorage {
                             data: staged.data,
                             created_at: staged.created_at,
                             accessed_at: staged.created_at,
+                            hits: 0,
                         },
                     );
                     Ok(())
@@ -725,7 +804,7 @@ impl StorageBackend for MemoryStorage {
         &'a self,
         cache_id: &'a str,
         key: &'a str,
-        _version: &'a str,
+        version: &'a str,
         expires_at: u64,
     ) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
@@ -735,6 +814,8 @@ impl StorageBackend for MemoryStorage {
                 cache_id.to_owned(),
                 Reservation {
                     key: key.to_owned(),
+                    version: version.to_owned(),
+                    created_at: unix_now(),
                     expires_at,
                 },
             );
@@ -756,6 +837,48 @@ impl StorageBackend for MemoryStorage {
                 .reservations
                 .values()
                 .any(|reservation| reservation.key == key && reservation.expires_at > now_unix))
+        })
+    }
+
+    fn open_reservation<'a>(
+        &'a self,
+        key: &'a str,
+        version: &'a str,
+        now_unix: u64,
+    ) -> BoxFuture<'a, io::Result<Option<String>>> {
+        Box::pin(async move {
+            let state = self.inner.read().await;
+            Ok(state
+                .ns(&self.namespace)
+                .reservations
+                .iter()
+                .filter(|(_, reservation)| {
+                    reservation.key == key
+                        && reservation.version == version
+                        && reservation.expires_at > now_unix
+                })
+                .max_by_key(|(_, reservation)| reservation.created_at)
+                .map(|(cache_id, _)| cache_id.clone()))
+        })
+    }
+
+    fn refresh_reservation<'a>(
+        &'a self,
+        cache_id: &'a str,
+        expires_at: u64,
+        cap_seconds: u64,
+    ) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            let mut state = self.inner.write().await;
+            let ns = state.ns_mut(&self.namespace);
+            match ns.reservations.get_mut(cache_id) {
+                Some(reservation) if reservation.expires_at > unix_now() => {
+                    let cap = reservation.created_at.saturating_add(cap_seconds);
+                    reservation.expires_at = expires_at.min(cap);
+                    Ok(())
+                }
+                _ => Err(not_found(cache_id)),
+            }
         })
     }
 
@@ -841,6 +964,7 @@ impl StorageBackend for MemoryStorage {
                     data,
                     created_at,
                     accessed_at: created_at,
+                    hits: 0,
                 },
             );
             ns.reservations.remove(cache_id);
@@ -910,6 +1034,7 @@ impl StorageBackend for MemoryStorage {
                     data,
                     created_at,
                     accessed_at: created_at,
+                    hits: 0,
                 },
             );
             ns.reservations.remove(cache_id);

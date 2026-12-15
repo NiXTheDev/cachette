@@ -103,6 +103,7 @@ fn state_with(identity: &Identity, storage: &Arc<MemoryStorage>, draining: bool)
         mode: AuthMode::Bearer,
         secret: None,
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![TOKEN.to_owned()],
         cluster_enabled: true,
     });
@@ -116,6 +117,8 @@ fn state_with(identity: &Identity, storage: &Arc<MemoryStorage>, draining: bool)
         max_size: 0,
         min_free: MinFree::Fraction(0.2),
         reservation_ttl_seconds: 3600,
+        reservation_max_lifetime_seconds: 24 * 3600,
+        verify_digest_on_read: false,
         key_case: KeyCase::Preserve,
         signed_url_ttl_seconds: 900,
         max_chunk_bytes: 64 * 1024 * 1024,

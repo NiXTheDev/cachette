@@ -13,6 +13,8 @@ pub mod identity;
 pub mod logging;
 pub mod metrics;
 pub mod ops;
+pub mod proxy;
+pub mod ratelimit;
 pub mod routes;
 pub mod state;
 pub mod storage;

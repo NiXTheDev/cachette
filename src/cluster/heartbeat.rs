@@ -32,6 +32,7 @@ use tokio_rustls::TlsConnector;
 use crate::auth;
 use crate::cluster::PeerTable;
 use crate::cluster::quota::{ClusterQuota, RuleVote, UsageReport};
+use crate::cluster::wire::{BINARY_TRANSPORT, HeartbeatWire, TRANSPORT_HEADER, encode_heartbeat};
 use crate::cluster::{PEER_PROTOCOL_HEADER, PEER_PROTOCOL_VERSION};
 use crate::config::{MinFree, split_host_port};
 use crate::storage::StorageBackend;
@@ -277,7 +278,10 @@ async fn send_all(
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .votes();
-    let payload = serde_json::json!({
+    // v1.4: heartbeat prefers the compact binary transport. A peer that only
+    // understands JSON rejects the frame with 400; retry the same heartbeat as
+    // JSON so a rolling upgrade never splits the cluster.
+    let json_body = serde_json::to_string(&serde_json::json!({
         "node_id": config.node_id,
         "used_bytes": used,
         "total_bytes": total,
@@ -286,8 +290,27 @@ async fn send_all(
         "quota_rules": quota_rules,
         "usage": usage,
         "ts": now,
-    });
-    let body = serde_json::to_string(&payload).expect("heartbeat JSON is a fixed shape");
+    }))
+    .expect("heartbeat JSON is a fixed shape");
+    let frame = HeartbeatWire {
+        protocol_version: PEER_PROTOCOL_VERSION,
+        node_id: Some(config.node_id.clone()),
+        used_bytes: used,
+        total_bytes: total,
+        draining: config.draining.load(Ordering::Relaxed),
+        ts: now,
+        quota_rules,
+        usage,
+    };
+    // An overlong config label cannot be framed; fall back to JSON for this
+    // tick instead of truncating an identity silently.
+    let body = match encode_heartbeat(&frame) {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            tracing::warn!(error = %err, "heartbeat binary frame unavailable; using JSON");
+            None
+        }
+    };
     let peers: Vec<_> = config
         .peer_table
         .snapshot()
@@ -305,9 +328,28 @@ async fn send_all(
     for peer in peers {
         let client = Arc::clone(client);
         let body = body.clone();
+        let json_body = json_body.clone();
         set.spawn(async move {
-            let attempt =
-                tokio::time::timeout(DIAL_BUDGET, exchange(&client, &peer.addr, &body)).await;
+            let attempt = match body {
+                Some(ref bytes) => {
+                    tokio::time::timeout(DIAL_BUDGET, exchange(&client, &peer.addr, bytes, true))
+                        .await
+                }
+                None => Ok(Ok(400_u16)),
+            };
+            // 400 here means "I do not understand binary-v1", not bad data
+            // (the frame was produced locally). One JSON retry keeps old
+            // peers healthy; any other status is reported as before.
+            let attempt = match attempt {
+                Ok(Ok(400)) => {
+                    tokio::time::timeout(
+                        DIAL_BUDGET,
+                        exchange(&client, &peer.addr, json_body.as_bytes(), false),
+                    )
+                    .await
+                }
+                other => other,
+            };
             (peer, attempt)
         });
     }
@@ -337,7 +379,8 @@ async fn send_all(
 async fn exchange(
     client: &Arc<RustlsClientConfig>,
     addr: &str,
-    body: &str,
+    body: &[u8],
+    binary: bool,
 ) -> std::io::Result<u16> {
     let (host, port) = split_host_port(addr).ok_or_else(|| {
         std::io::Error::new(
@@ -365,13 +408,27 @@ async fn exchange(
                 format!("TLS handshake failed: {err}"),
             )
         })?;
-    let request = format!(
+    // The binary frame is not UTF-8, so the header and the body are written
+    // separately instead of formatting them into one String.
+    let transport = if binary {
+        format!("{TRANSPORT_HEADER}: {BINARY_TRANSPORT}\r\n")
+    } else {
+        String::new()
+    };
+    let content_type = if binary {
+        "application/octet-stream"
+    } else {
+        "application/json"
+    };
+    let head = format!(
         "POST {HEARTBEAT_PATH} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
          {PEER_PROTOCOL_HEADER}: {PEER_PROTOCOL_VERSION}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+         {transport}\
+         Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    stream.write_all(request.as_bytes()).await?;
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await?;
     let text = String::from_utf8_lossy(&raw);

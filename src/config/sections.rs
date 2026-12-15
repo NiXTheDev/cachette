@@ -20,6 +20,22 @@ use crate::config::v13::{ForgeAuthConfig, StorageInstanceConfig};
 pub struct ServerConfig {
     pub listen: String,
     pub external_url: Option<String>,
+    /// IP addresses or CIDR ranges of reverse proxies whose
+    /// `X-Forwarded-For` / `X-Real-IP` headers are trusted. Empty means no
+    /// header is trusted and the socket peer is authoritative.
+    pub trusted_proxies: Vec<String>,
+    /// Strict Twirp mode: only `/twirp/*` (plus health/metrics) is served and
+    /// requests must declare exactly `Content-Type: application/json`. Off by
+    /// default so v1 clients keep working.
+    pub strict_twirp: bool,
+    /// Who owns request rate limiting: the reverse proxy, cachette, or none.
+    pub rate_limit_mode: RateLimitMode,
+    /// Per-client-IP request budget per minute when mode is `cachette`.
+    pub rate_limit_per_minute: u32,
+    /// Maximum bytes buffered at once across requests that must hold a whole
+    /// chunk in memory (relayed v1 PATCH and peer upload). `0` = unlimited.
+    pub max_concurrent_upload_bytes: u64,
+
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     /// Largest single uploaded chunk/block accepted (bytes). Bounds how much
@@ -29,6 +45,7 @@ pub struct ServerConfig {
     /// Graceful-shutdown drain window (plan task 47): on SIGTERM/SIGINT the
     /// node advertises `draining`, refuses new uploads with `503`, and keeps
     /// serving in-flight requests for up to this many seconds before exiting.
+    #[serde(rename = "drain_grace", alias = "drain_grace_seconds")]
     pub drain_grace_seconds: u64,
     /// v1.3 control-plane state directory (or a `.db` file path). Populated by
     /// legacy normalization for v1.2 configs; later slices resolve the
@@ -38,7 +55,18 @@ pub struct ServerConfig {
     pub max_size: Option<u64>,
     pub eviction: Option<String>,
     pub key_case: Option<String>,
+    #[serde(rename = "reservation_ttl", alias = "reservation_ttl_seconds")]
     pub reservation_ttl_seconds: Option<u64>,
+    /// v1.4: absolute lease cap, accepted in the legacy `[server]` shape that
+    /// `config example` emits; the resolved value lives in `[cache]`.
+    #[serde(
+        rename = "reservation_max_lifetime",
+        alias = "reservation_max_lifetime_seconds"
+    )]
+    pub reservation_max_lifetime_seconds: Option<u64>,
+    /// Read-time digest verification toggle, accepted in the legacy
+    /// `[server]` shape that `config example` emits.
+    pub verify_digest_on_read: Option<bool>,
     /// v1.3: old `[log]` keys, copied here at load time.
     pub level: Option<String>,
     pub format: Option<String>,
@@ -49,6 +77,11 @@ impl Default for ServerConfig {
         Self {
             listen: String::from("0.0.0.0:8080"),
             external_url: None,
+            trusted_proxies: Vec::new(),
+            strict_twirp: false,
+            rate_limit_mode: RateLimitMode::Proxy,
+            rate_limit_per_minute: 300,
+            max_concurrent_upload_bytes: 256 * 1024 * 1024,
             tls_cert: None,
             tls_key: None,
             max_chunk_bytes: 64 * 1024 * 1024,
@@ -58,10 +91,26 @@ impl Default for ServerConfig {
             eviction: None,
             key_case: None,
             reservation_ttl_seconds: None,
+            reservation_max_lifetime_seconds: None,
+            verify_digest_on_read: None,
             level: None,
             format: None,
         }
     }
+}
+
+/// Who enforces the per-client-IP request budget.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RateLimitMode {
+    /// No in-process limiting; an upstream proxy or nothing enforces it.
+    Off,
+    /// The reverse proxy is authoritative (the default). Cachette still
+    /// resolves the real client IP for logs/metrics when `trusted_proxy` is on.
+    #[default]
+    Proxy,
+    /// Cachette enforces `rate_limit_per_minute` per resolved client IP.
+    Cachette,
 }
 
 /// `[storage]` - backend selection plus the `fs` sub-table.
@@ -81,6 +130,9 @@ pub struct StorageConfig {
     /// §5): a `default` plus exact and wildcard overrides. Absent or empty
     /// means every namespace is unlimited.
     pub quotas: QuotasConfig,
+    /// Per-namespace retention rules (v1.4): `default` plus exact/wildcard
+    /// overrides; absent or empty means retention is off.
+    pub retention: super::retention::RetentionConfig,
     /// v1.3 repeatable `[[storage]]` instances. A legacy `[storage.fs]` config
     /// gets a synthesized `default` instance at load time.
     pub instances: Vec<StorageInstanceConfig>,
@@ -96,6 +148,7 @@ impl Default for StorageConfig {
             cdc: CdcConfig::default(),
             namespaces: BTreeMap::new(),
             quotas: QuotasConfig::default(),
+            retention: super::retention::RetentionConfig::default(),
             instances: Vec::new(),
             routes: BTreeMap::new(),
         }
@@ -170,7 +223,18 @@ pub struct CacheConfig {
     pub max_size: u64,
     pub eviction: Eviction,
     pub key_case: KeyCase,
+    #[serde(rename = "reservation_ttl", alias = "reservation_ttl_seconds")]
     pub reservation_ttl_seconds: u64,
+    /// Sliding-lease ceiling: an open reservation can never live longer than
+    /// this duration from its first reserve, however many chunks arrive.
+    #[serde(
+        rename = "reservation_max_lifetime",
+        alias = "reservation_max_lifetime_seconds"
+    )]
+    pub reservation_max_lifetime_seconds: u64,
+    /// Hash each full-body download and refuse to serve it when the bytes no
+    /// longer match the digest recorded at publish time (bitrot guard).
+    pub verify_digest_on_read: bool,
 }
 
 impl Default for CacheConfig {
@@ -180,6 +244,8 @@ impl Default for CacheConfig {
             eviction: Eviction::Lru,
             key_case: KeyCase::Preserve,
             reservation_ttl_seconds: 3600,
+            reservation_max_lifetime_seconds: 24 * 3600,
+            verify_digest_on_read: false,
         }
     }
 }
@@ -219,7 +285,11 @@ pub struct AuthConfig {
     pub secret_file: Option<PathBuf>,
     pub tokens: Vec<String>,
     /// 0 = disabled (GitHub parity, M14).
+    #[serde(rename = "hmac_max_age", alias = "hmac_max_age_seconds")]
     pub hmac_max_age_seconds: u64,
+    /// Future clock-skew tolerance for HMAC timestamps.
+    #[serde(rename = "hmac_leeway", alias = "hmac_leeway_seconds")]
+    pub hmac_leeway_seconds: u64,
     /// OIDC RS256 bearer acceptance (v1.1); `None` = table absent = disabled.
     pub oidc: Option<OidcConfig>,
     /// Forge runtime-token acceptance (v1.2 Plane B,
@@ -230,12 +300,15 @@ pub struct AuthConfig {
     pub forge: BTreeMap<String, ForgeAuthConfig>,
     /// v1.3: old `[v1]`/`[v2]` keys and `[auth.oidc]` globals, copied here at
     /// load time. Runtime still reads the legacy locations for now.
+    #[serde(rename = "signed_url_ttl", alias = "signed_url_ttl_seconds")]
     pub signed_url_ttl_seconds: Option<u64>,
     pub jwt_secret: Option<String>,
     /// Read the Twirp JWT secret from this file instead of `jwt_secret`.
     /// Mutually exclusive with `jwt_secret`.
     pub jwt_secret_file: Option<PathBuf>,
+    #[serde(rename = "jwt_ttl", alias = "jwt_ttl_seconds")]
     pub jwt_ttl_seconds: Option<u64>,
+    #[serde(rename = "oidc_jwks_refresh", alias = "oidc_jwks_refresh_seconds")]
     pub oidc_jwks_refresh_seconds: Option<u64>,
     pub oidc_jwks_max_keys: Option<u64>,
     pub oidc_jwks_ca_pem: Option<PathBuf>,
@@ -249,6 +322,7 @@ impl Default for AuthConfig {
             secret_file: None,
             tokens: Vec::new(),
             hmac_max_age_seconds: 600,
+            hmac_leeway_seconds: 5,
             oidc: None,
             runtime: BTreeMap::new(),
             forge: BTreeMap::new(),
@@ -366,6 +440,7 @@ pub struct OidcConfig {
     pub enabled: bool,
     /// Periodic JWKS re-fetch interval (lazy unknown-kid refresh happens
     /// regardless); 0 is rejected by `config::validate`.
+    #[serde(rename = "jwks_refresh", alias = "jwks_refresh_seconds")]
     pub jwks_refresh_seconds: u64,
     /// Hard cap on cached keys server-wide (rotation-flooding guard).
     pub jwks_max_keys: usize,
@@ -418,7 +493,8 @@ pub struct OidcIssuerConfig {
     /// Optional claim -> exact-value pin (`repository = "owner/repo"`).
     /// Array-valued claims authorize when they contain the value.
     pub require: BTreeMap<String, String>,
-    /// Clock skew tolerated on `exp`/`nbf` (seconds) for this issuer.
+    /// Clock skew tolerated on `exp`/`nbf` for this issuer.
+    #[serde(rename = "leeway", alias = "leeway_seconds")]
     pub leeway_seconds: u64,
     /// Trust roots for this issuer's JWKS fetch; overrides
     /// `[auth.oidc] jwks_ca_pem`.
@@ -463,6 +539,7 @@ impl Default for OidcConfig {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct V1Config {
+    #[serde(rename = "signed_url_ttl", alias = "signed_url_ttl_seconds")]
     pub signed_url_ttl_seconds: u64,
 }
 
@@ -480,6 +557,7 @@ impl Default for V1Config {
 pub struct V2Config {
     /// Falls back to `[auth] secret` when unset.
     pub jwt_secret: Option<String>,
+    #[serde(rename = "jwt_ttl", alias = "jwt_ttl_seconds")]
     pub jwt_ttl_seconds: u64,
 }
 
@@ -510,7 +588,9 @@ pub struct ClusterConfig {
     pub tiebreak: Tiebreak,
     /// Defaults to `<storage.fs.path>/identity` (M6).
     pub cert_path: Option<PathBuf>,
+    #[serde(rename = "heartbeat_interval", alias = "heartbeat_interval_seconds")]
     pub heartbeat_interval_seconds: u64,
+    #[serde(rename = "peer_timeout", alias = "peer_timeout_seconds")]
     pub peer_timeout_seconds: u64,
 }
 

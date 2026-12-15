@@ -20,21 +20,28 @@ mod v1;
 mod v2_download;
 mod v2_upload;
 
+use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 
 use axum::Json;
 use axum::Router;
-use axum::body::HttpBody;
+use axum::body::{HttpBody, to_bytes};
 use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, request::Parts};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
+use bytes::Buf;
+use http_body::{Frame, SizeHint};
 
 use crate::auth;
 use crate::cluster::{PEER_PROTOCOL_HEADER, PEER_PROTOCOL_VERSION};
 use crate::error::ApiError;
+use crate::metrics::Metrics;
+use crate::ratelimit::Decision;
 use crate::state::AppState;
 use crate::tls::{PeerCert, PeerPins};
 
@@ -72,10 +79,12 @@ pub fn router(state: AppState) -> Router {
     let admin_routes = Router::new()
         .route("/_internal/register", post(register_token))
         .route("/_internal/revoke", post(revoke_token))
+        .route("/_internal/tokens", get(list_tokens))
         .route("/_internal/cluster", get(cluster_status))
         .route("/_internal/cluster/peers/add", post(peer_add))
         .route("/_internal/cluster/peers/remove", post(peer_remove))
-        .route("/_internal/cluster/peers/edit", post(peer_edit));
+        .route("/_internal/cluster/peers/edit", post(peer_edit))
+        .route("/_internal/urls/revoke", post(revoke_url));
     let v1_routes = Router::new()
         .route("/_apis/artifactcache/cache", get(v1::find))
         .route("/_apis/artifactcache/caches", post(v1::reserve))
@@ -95,19 +104,27 @@ pub fn router(state: AppState) -> Router {
     let v2_routes = Router::new()
         .route("/v2/upload/{entryId}", put(v2_upload::upload))
         .route("/v2/artifacts/{entryId}", get(v2_download::download));
-    Router::new()
+    let mut api = Router::new()
         .route("/health", get(health::health))
         .route("/healthz", get(health::health))
         .route("/readyz", get(health::readyz))
-        .route("/metrics", get(metrics))
-        .merge(peer_routes)
-        .merge(admin_routes)
-        .merge(v1_routes)
-        .merge(twirp_routes)
-        .merge(v2_routes)
-        .with_state(state.clone())
-        .fallback(fallback_404)
-        .method_not_allowed_fallback(fallback_405)
+        .route("/metrics", get(metrics));
+    if state.strict_twirp {
+        // Strict mode serves only Twirp (plus the ops endpoints above); v1,
+        // admin and peer routes are gone, so a stock actions/cache client
+        // cannot accidentally talk to a strict listener.
+        api = api.merge(twirp_routes);
+    } else {
+        api = api
+            .merge(peer_routes)
+            .merge(admin_routes)
+            .merge(v1_routes)
+            .merge(twirp_routes)
+            .merge(v2_routes);
+    }
+    api.with_state(state.clone())
+        .fallback(mode_fallback)
+        .method_not_allowed_fallback(mode_fallback_405)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             refuse_uploads_while_draining,
@@ -116,7 +133,115 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             auth::require_auth,
         ))
-        .layer(middleware::from_fn_with_state(state, record_metrics))
+        // Rate limiting is INSIDE the metrics layer so 429s are counted; it
+        // still runs before auth, which has no work to do for rejected calls.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_request,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            record_metrics,
+        ))
+        // Erase the handler state so the router keeps its `Router<()>` type,
+        // as it did before the fallbacks started reading state themselves.
+        .with_state(state)
+}
+
+/// Reserve part of the global relayed-upload buffer before a handler copies a
+/// whole chunk into memory. A timeout turns sustained pressure into a 503 with
+/// `Retry-After` instead of an unbounded queue of buffered chunks.
+async fn acquire_upload_budget(
+    state: &AppState,
+    bytes: u64,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Box<Response>> {
+    let wanted = usize::try_from(bytes).unwrap_or(usize::MAX);
+    match state.acquire_upload_bytes(wanted).await {
+        Some(permit) => Ok(permit),
+        None => {
+            let mut response =
+                ApiError::Unavailable(String::from("relayed upload buffer busy")).into_response();
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            Err(Box::new(response))
+        }
+    }
+}
+
+/// Resolve the client IP used for rate limiting. Forwarded headers are read
+/// only when the immediate socket peer is in `[server] trusted_proxies`.
+/// `X-Forwarded-For` is read right-to-left: nginx's default
+/// `$proxy_add_x_forwarded_for` appends the observed peer to a
+/// client-controlled prefix, so the leftmost value is spoofable. `X-Real-IP`
+/// is only a fallback for proxies that do not send XFF. `None` means no
+/// socket information at all (library embedders), which must not collapse
+/// every caller into one bucket.
+fn client_ip(request: &Request, state: &AppState) -> Option<IpAddr> {
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<PeerCert>>()
+        .map(|peer| peer.remote.ip());
+    if let Some(peer) = peer_ip
+        && state.trusted_proxies.contains(peer)
+    {
+        if let Some(value) = request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            && let Some(ip) = value
+                .split(',')
+                .rev()
+                .find_map(|part| part.trim().parse::<IpAddr>().ok())
+        {
+            return Some(ip);
+        }
+        if let Some(value) = request
+            .headers()
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            && let Ok(ip) = value.trim().parse::<IpAddr>()
+        {
+            return Some(ip);
+        }
+    }
+    peer_ip
+}
+
+/// Reject requests over the configured per-IP budget with `429` and
+/// `Retry-After`. In `proxy`/`off` modes this is a single relaxed-read no-op.
+async fn rate_limit_request(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let limiter = state
+        .rate_limit
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if !limiter.enabled() {
+        return next.run(request).await;
+    }
+    let Some(ip) = client_ip(&request, &state) else {
+        // No socket peer (embedded/unit-test router): rate limiting is not
+        // meaningful without an identity, so admit the request.
+        return next.run(request).await;
+    };
+    let now = crate::auth::now_secs().max(0) as u64;
+    match limiter.check(ip, now) {
+        Decision::Allow => next.run(request).await,
+        Decision::RetryAfter(seconds) => {
+            let mut response =
+                ApiError::TooManyRequests(String::from("rate limit exceeded")).into_response();
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&seconds.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("60")),
+            );
+            response
+        }
+    }
 }
 
 /// `GET /metrics` — Prometheus text exposition of the hand-counted counters and
@@ -144,28 +269,94 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-/// Count one request into `requests_total{route,code}` and the byte counters
-/// (sizes only — request/response BODIES are never logged or buffered here).
-///
-/// `bytes_in`/`bytes_out` prefer the `Content-Length` header, then fall back to
-/// the body's exact size hint (accurate for buffered bodies even when no header
-/// is present, e.g. proxied or in-process). A truly streaming/unknown-length
-/// body contributes 0 — still a sane, non-negative counter.
-async fn record_metrics(State(state): State<AppState>, request: Request, next: Next) -> Response {
+/// Which direction a [`CountingBody`] measures.
+#[derive(Clone, Copy)]
+enum Direction {
+    In,
+    Out,
+}
+
+/// Wraps a request or response body and adds each frame's bytes to the metric
+/// as they stream past. Unlike a `Content-Length` read, this counts the bytes
+/// that actually travel, including chunked uploads and relayed downloads.
+struct CountingBody {
+    inner: axum::body::Body,
+    metrics: Arc<Metrics>,
+    direction: Direction,
+}
+
+impl HttpBody for CountingBody {
+    type Data = axum::body::Bytes;
+    type Error = <axum::body::Body as HttpBody>::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let bytes = data.remaining() as u64;
+                    match this.direction {
+                        Direction::In => this.metrics.add_bytes_in(bytes),
+                        Direction::Out => this.metrics.add_bytes_out(bytes),
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            other => other,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+}
+
+/// Count one request into `requests_total{route,code}` and wrap both bodies so
+/// `bytes_in`/`bytes_out` accumulate the bytes actually sent over the wire.
+async fn record_metrics(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let path = request.uri().path().to_owned();
-    let bytes_in = declared_len(request.headers())
-        .or_else(|| request.body().size_hint().exact())
-        .unwrap_or(0);
+    let incoming = std::mem::replace(request.body_mut(), axum::body::Body::empty());
+    *request.body_mut() = axum::body::Body::new(CountingBody {
+        inner: incoming,
+        metrics: state.metrics.clone(),
+        direction: Direction::In,
+    });
+    let started = std::time::Instant::now();
     let response = next.run(request).await;
-    let (parts, body) = response.into_parts();
-    let bytes_out = declared_len(&parts.headers)
-        .or_else(|| body.size_hint().exact())
-        .unwrap_or(0);
-    let code = parts.status.as_u16();
+    let code = response.status().as_u16();
     state.metrics.record_request(&path, code);
-    state.metrics.add_bytes_in(bytes_in);
-    state.metrics.add_bytes_out(bytes_out);
-    Response::from_parts(parts, body)
+    // Observe at header time: hyper does not always poll a body to EOF (empty
+    // and Full bodies end without another poll), so body-completion timing
+    // missed most requests. This records every response, including 204/errors.
+    state.metrics.observe_request_latency(started.elapsed());
+    match code {
+        401 => state
+            .metrics
+            .inc_auth_failure(crate::metrics::AuthFailure::Unauthorized),
+        403 => state
+            .metrics
+            .inc_auth_failure(crate::metrics::AuthFailure::Forbidden),
+        500..=599 => state.metrics.inc_backend_error(),
+        _ => {}
+    }
+    let (parts, outgoing) = response.into_parts();
+    let counted = axum::body::Body::new(CountingBody {
+        inner: outgoing,
+        metrics: state.metrics.clone(),
+        direction: Direction::Out,
+    });
+    (parts, counted).into_response()
 }
 
 /// Refuse NEW uploads with `503 + Retry-After` while the node is draining
@@ -212,12 +403,44 @@ fn starts_new_upload(request: &Request) -> bool {
     }
 }
 
-/// Parse a `Content-Length` header, if present and well-formed.
-fn declared_len(headers: &axum::http::HeaderMap) -> Option<u64> {
-    headers
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
+/// Body of `POST /_internal/urls/revoke` — the exact triple a capability
+/// URL was minted over. Admin-gated like the other registration routes.
+#[derive(serde::Deserialize)]
+struct RevokeUrlBody {
+    path: String,
+    id: String,
+    exp: i64,
+    /// Namespace bound into the URL's MAC; absent means the legacy namespace.
+    #[serde(default)]
+    namespace: String,
+}
+
+/// Surgically revoke one outstanding capability URL without rotating the
+/// secret (which would invalidate every other URL). Admin-gated like every
+/// other `/_internal/*` handler; bounded and idempotent.
+async fn revoke_url(State(state): State<AppState>, request: Request) -> Response {
+    if !admin_authorized(&state, &request) {
+        return ApiError::Unauthorized(String::from("authentication required")).into_response();
+    }
+    let (_, body) = request.into_parts();
+    let bytes = match to_bytes(body, 4096).await {
+        Ok(bytes) => bytes,
+        Err(_) => return ApiError::BadRequest(String::from("body too large")).into_response(),
+    };
+    let body: RevokeUrlBody = match serde_json::from_slice(&bytes) {
+        Ok(body) => body,
+        Err(err) => {
+            return ApiError::BadRequest(format!("invalid revoke body: {err}")).into_response();
+        }
+    };
+    let added = match state
+        .url_revocations
+        .revoke(&body.path, &body.id, body.exp, &body.namespace)
+    {
+        Ok(added) => added,
+        Err(err) => return ApiError::Unavailable(err.to_string()).into_response(),
+    };
+    Json(serde_json::json!({ "revoked": added })).into_response()
 }
 
 /// HMAC secret for v2 capability URLs (task 24 mints, tasks 25/26 validate).
@@ -326,16 +549,46 @@ const HEARTBEAT_SKEW_SECS: u64 = 10;
 /// `last_hello` — and the response reports `accepted: false`. The identity
 /// falls back to the client-certificate fingerprint, exactly like hello.
 async fn peer_heartbeat(State(state): State<AppState>, request: Request) -> Response {
+    use crate::cluster::wire::{BINARY_TRANSPORT, TRANSPORT_HEADER, decode_heartbeat};
+
     let (parts, body) = request.into_parts();
+    let binary = parts
+        .headers
+        .get(TRANSPORT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        == Some(BINARY_TRANSPORT);
     let fingerprint = client_fingerprint(&parts).unwrap_or_default();
-    let bytes = match axum::body::to_bytes(body, 4096).await {
+    // Heartbeats carry every quota vote and per-instance usage row. The wire
+    // decoder caps record count at 4096, so a 1 MiB ceiling is generous while
+    // still bounded; `hello` stays at 4 KiB (it has no variable arrays).
+    let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
         Ok(bytes) => bytes,
         Err(_) => return ApiError::BadRequest(String::from("body too large")).into_response(),
     };
-    let beat: HeartbeatBody = match serde_json::from_slice(&bytes) {
-        Ok(beat) => beat,
-        Err(_) => {
-            return ApiError::BadRequest(String::from("invalid heartbeat body")).into_response();
+    let beat: HeartbeatBody = if binary {
+        match decode_heartbeat(&bytes) {
+            Ok(wire) => HeartbeatBody {
+                node_id: wire.node_id,
+                used_bytes: wire.used_bytes,
+                total_bytes: wire.total_bytes,
+                draining: wire.draining,
+                protocol_version: Some(wire.protocol_version),
+                quota_rules: wire.quota_rules,
+                usage: wire.usage,
+                ts: wire.ts,
+            },
+            Err(err) => {
+                return ApiError::BadRequest(format!("invalid binary heartbeat: {err}"))
+                    .into_response();
+            }
+        }
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(beat) => beat,
+            Err(_) => {
+                return ApiError::BadRequest(String::from("invalid heartbeat body"))
+                    .into_response();
+            }
         }
     };
     // Defense in depth on top of the header gate (see `peer_hello`).
@@ -350,7 +603,14 @@ async fn peer_heartbeat(State(state): State<AppState>, request: Request) -> Resp
     // overflow-panic the skew check; only the magnitude matters.
     if now.wrapping_sub(beat.ts).unsigned_abs() > HEARTBEAT_SKEW_SECS {
         tracing::debug!(node_id = %node_id, ts = beat.ts, now, "stale heartbeat ts ignored");
-        return Json(serde_json::json!({ "accepted": false })).into_response();
+        let mut response = Json(serde_json::json!({ "accepted": false })).into_response();
+        if binary {
+            response.headers_mut().insert(
+                TRANSPORT_HEADER,
+                axum::http::HeaderValue::from_static(BINARY_TRANSPORT),
+            );
+        }
+        return response;
     }
     let table = &state.peer_table;
     table.heartbeat(
@@ -362,7 +622,14 @@ async fn peer_heartbeat(State(state): State<AppState>, request: Request) -> Resp
         beat.draining,
     );
     state.observe_quota(&node_id, beat.quota_rules, beat.usage);
-    Json(serde_json::json!({ "accepted": true })).into_response()
+    let mut response = Json(serde_json::json!({ "accepted": true })).into_response();
+    if binary {
+        response.headers_mut().insert(
+            TRANSPORT_HEADER,
+            axum::http::HeaderValue::from_static(BINARY_TRANSPORT),
+        );
+    }
+    response
 }
 
 /// `GET /_internal/peers` — debug peer list (plan task 28, criterion 7).
@@ -431,10 +698,44 @@ struct HeartbeatBody {
     ts: i64,
 }
 
-/// Query parameter for the admin token routes: `?token=<token>`.
+/// Query parameter for the admin token routes. Kept for compatibility; new
+/// callers should use a body or the `X-Cachette-Token` header so the secret
+/// never lands in proxy access logs.
 #[derive(serde::Deserialize)]
 struct TokenParams {
     token: Option<String>,
+}
+
+/// JSON body for the admin token routes.
+#[derive(serde::Deserialize, Default)]
+struct TokenBody {
+    token: Option<String>,
+    expires_in_seconds: Option<i64>,
+    scope: Option<String>,
+    tenant: Option<String>,
+    all: bool,
+}
+
+const TOKEN_HEADER: &str = "x-cachette-token";
+
+/// Parse the optional JSON body of a token admin route. An empty body means
+/// no body fields, so the query/header forms keep working.
+async fn token_body(request: Request) -> TokenBody {
+    let (_, body) = request.into_parts();
+    let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
+    if bytes.is_empty() {
+        TokenBody::default()
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+}
+
+fn warn_query_token(params: &TokenParams) {
+    if params.token.is_some() {
+        tracing::warn!(
+            "token passed in the query string; use a JSON body or X-Cachette-Token instead"
+        );
+    }
 }
 
 /// `POST /_internal/register?token=<token>` — mint a dynamic bearer token.
@@ -442,16 +743,39 @@ struct TokenParams {
 async fn register_token(
     State(state): State<AppState>,
     Query(params): Query<TokenParams>,
+    headers: HeaderMap,
     request: Request,
 ) -> Response {
     if !admin_authorized(&state, &request) {
         return ApiError::Unauthorized(String::from("authentication required")).into_response();
     }
-    let Some(token) = params.token.filter(|token| !token.is_empty()) else {
-        return ApiError::BadRequest(String::from("token query parameter is required"))
-            .into_response();
+    warn_query_token(&params);
+    let body = token_body(request).await;
+    let token = params
+        .token
+        .or_else(|| {
+            headers
+                .get(TOKEN_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        })
+        .or(body.token.clone())
+        .filter(|token| !token.is_empty());
+    let Some(token) = token else {
+        return ApiError::BadRequest(String::from(
+            "token is required in the body, X-Cachette-Token, or ?token=",
+        ))
+        .into_response();
     };
-    match state.tokens.register(&token).await {
+    let opts = crate::auth::tokens::RegisterOptions {
+        expires_at: body
+            .expires_in_seconds
+            .filter(|ttl| *ttl > 0)
+            .map(|ttl| auth::now_secs() + ttl),
+        scope: body.scope,
+        tenant: body.tenant,
+    };
+    match state.tokens.register(&token, opts).await {
         Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
         Err(err) => {
             tracing::error!(error = %err, "token register failed");
@@ -465,19 +789,57 @@ async fn register_token(
 async fn revoke_token(
     State(state): State<AppState>,
     Query(params): Query<TokenParams>,
+    headers: HeaderMap,
     request: Request,
 ) -> Response {
     if !admin_authorized(&state, &request) {
         return ApiError::Unauthorized(String::from("authentication required")).into_response();
     }
-    let Some(token) = params.token.filter(|token| !token.is_empty()) else {
-        return ApiError::BadRequest(String::from("token query parameter is required"))
-            .into_response();
+    warn_query_token(&params);
+    let body = token_body(request).await;
+    if body.all {
+        return match state.tokens.revoke_all().await {
+            Ok(()) => Json(serde_json::json!({"ok": true, "all": true})).into_response(),
+            Err(err) => {
+                tracing::error!(error = %err, "token revoke-all failed");
+                ApiError::Internal.into_response()
+            }
+        };
+    }
+    let token = params
+        .token
+        .or_else(|| {
+            headers
+                .get(TOKEN_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        })
+        .or(body.token.clone())
+        .filter(|token| !token.is_empty());
+    let Some(token) = token else {
+        return ApiError::BadRequest(String::from(
+            "token is required in the body, X-Cachette-Token, or ?token=; set all=true to revoke everything",
+        ))
+        .into_response();
     };
     match state.tokens.revoke(&token).await {
         Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
         Err(err) => {
             tracing::error!(error = %err, "token revoke failed");
+            ApiError::Internal.into_response()
+        }
+    }
+}
+
+/// `GET /_internal/tokens` — list registered tokens with digests masked.
+async fn list_tokens(State(state): State<AppState>, request: Request) -> Response {
+    if !admin_authorized(&state, &request) {
+        return ApiError::Unauthorized(String::from("authentication required")).into_response();
+    }
+    match state.tokens.list().await {
+        Ok(tokens) => Json(serde_json::json!({ "tokens": tokens })).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "token list failed");
             ApiError::Internal.into_response()
         }
     }
@@ -724,4 +1086,35 @@ async fn fallback_404(uri: Uri) -> Response {
 /// hit with an unsupported method (axum's default 405 has an empty body).
 async fn fallback_405() -> Response {
     ApiError::MethodNotAllowed.into_response()
+}
+
+/// Strict-mode fallbacks keep the error shape Twirp clients expect, even on
+/// paths that are not Twirp at all (they are `bad_route` there by definition).
+async fn strict_fallback_404() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({"code":"bad_route","msg":"not found"})),
+    )
+        .into_response()
+}
+
+async fn strict_fallback_405() -> Response {
+    ApiError::MethodNotAllowed.into_twirp_response()
+}
+
+/// One handler for both modes so axum sees a single concrete handler type.
+async fn mode_fallback(State(state): State<AppState>, uri: Uri) -> Response {
+    if state.strict_twirp {
+        strict_fallback_404().await
+    } else {
+        fallback_404(uri).await
+    }
+}
+
+async fn mode_fallback_405(State(state): State<AppState>) -> Response {
+    if state.strict_twirp {
+        strict_fallback_405().await
+    } else {
+        fallback_405().await
+    }
 }

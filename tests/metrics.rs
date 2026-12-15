@@ -65,6 +65,7 @@ fn metrics_state() -> AppState {
         mode: AuthMode::Bearer,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![TOKEN.to_owned()],
         cluster_enabled: false,
     });
@@ -139,6 +140,44 @@ async fn one_save(app: &Router) {
 
 fn body_str(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[tokio::test]
+async fn byte_counters_count_actual_streamed_bodies() {
+    let state = metrics_state();
+    let metrics = state.metrics.clone();
+    let app = routes::router(state);
+
+    // No Content-Length: the old size-hint-only counter saw 0 for this body.
+    let payload = br#"{"key":"stream-key","version":"v1"}"#;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/_apis/artifactcache/caches")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_vec()))
+        .expect("request builds");
+    let (status, response_body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "reserve ok");
+
+    let text = metrics.render_prometheus();
+    let read = |name: &str| -> u64 {
+        text.lines()
+            .find(|line| line.starts_with(&format!("{name} ")))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        read("cachette_bytes_in"),
+        payload.len() as u64,
+        "request bytes counted from streamed frames:\n{text}"
+    );
+    assert_eq!(
+        read("cachette_bytes_out"),
+        response_body.len() as u64,
+        "response bytes counted from streamed frames:\n{text}"
+    );
 }
 
 #[tokio::test]

@@ -5,12 +5,19 @@
 # data_path = "/etc/cachette" # directory -> <dir>/cachette.db, or a .db file path
 listen = "0.0.0.0:8080" # runner-facing listener (host:port)
 # external_url = "http://127.0.0.1:8080" # runner-visible base URL
+trusted_proxies = [] # proxy IPs / CIDRs whose forwarded headers are trusted
+strict_twirp = false # serve only Twirp routes; require exact JSON content type
+rate_limit_mode = "proxy" # off | proxy | cachette
+rate_limit_per_minute = 300 # per-IP budget when mode = cachette
+max_concurrent_upload_bytes = 268435456 # whole chunks buffered at once across relay uploads; 0 = unlimited
 max_size = 0 # 0 = use disk total; accepts bytesizes like "32GiB"
 eviction = "lru" # lru | oldest | none
 key_case = "preserve" # preserve | lower
-reservation_ttl_seconds = 3600 # reservation lifetime
+reservation_ttl = 3600 # reservation lease (slides on each chunk)
+reservation_max_lifetime = 86400 # absolute reservation lease cap
+verify_digest_on_read = false # verify full downloads against the stored digest
 max_chunk_bytes = 67108864 # largest single upload chunk
-drain_grace_seconds = 30 # graceful-shutdown window
+drain_grace = 30 # graceful-shutdown window
 # tls_cert = "/etc/cachette/tls.crt" # TLS cert (must be set with tls_key)
 # tls_key = "/etc/cachette/tls.key" # TLS key
 level = "info" # log level
@@ -21,12 +28,13 @@ mode = "merge" # hmac | bearer | merge
 secret = "CHANGE_ME_MIN_16_CHARS" # HMAC key (minimum 16 characters); exclusive with secret_file
 # secret_file = "/etc/cachette/hmac.secret" # read HMAC key from a file instead of secret (xor)
 # tokens = [] # static bearer tokens
-hmac_max_age_seconds = 600 # 0 disables the staleness check
-signed_url_ttl_seconds = 900 # v1/v2 capability URL lifetime
+hmac_max_age = 600 # 0 disables the staleness check
+hmac_leeway = 5 # future clock-skew tolerance for HMAC timestamps
+signed_url_ttl = 900 # v1/v2 capability URL lifetime
 # jwt_secret = "CHANGE_ME_MIN_16_CHARS" # falls back to [auth] secret; exclusive with jwt_secret_file
 # jwt_secret_file = "/etc/cachette/jwt.secret" # read Twirp JWT key from a file instead of jwt_secret (xor)
-jwt_ttl_seconds = 300 # Twirp v2 JWT lifetime
-# oidc_jwks_refresh_seconds = 1800 # JWKS prefetch interval
+jwt_ttl = 300 # Twirp v2 JWT lifetime
+# oidc_jwks_refresh = 1800 # JWKS prefetch interval
 # oidc_jwks_max_keys = 32 # cached-key cap
 # oidc_jwks_ca_pem = "/etc/ssl/certs/ca-certificates.crt" # default JWKS trust roots
 
@@ -40,7 +48,7 @@ hmac_secret = "CHANGE_ME_MIN_16_CHARS" # runner cache.secret; yields forge + sig
 # oidc_jwks_url = "https://idp.example.org/realms/ci/protocol/openid-connect/certs" # explicit JWKS endpoint
 # oidc_tenant_claim = "repository" # claim whose value becomes the tenant
 # oidc_require = { "groups" = "ci" } # claim pins
-# oidc_leeway_seconds = 30 # clock skew
+# oidc_leeway = 30 # clock skew
 
 [storage.fs]
 path = "/var/lib/cachette" # legacy local root; also the default control-DB directory
@@ -55,11 +63,17 @@ enabled = false # content-defined chunking
 # backfill = true # convert existing whole entries
 # backfill_delay_ms = 100 # pace between conversions
 
+[storage.retention.default]
+# max_age = "7d" # evict when last read is older than this
+# max_entries = 1000 # keep only the newest N entries per namespace
+# min_hits = 1 # evict entries with fewer reads
+
 [[storage.instances]]
 name = "default" # routing target; repeat this block for more instances
 type = "fs" # fs | s3 | webdav | copyparty | azure | ftp | sftp
 path = "/var/lib/cachette" # local root (also the mount point for mounted SMB/NFS/WebDAV)
 # mount_url = "//nas.example.org/cache" # documentation only: what is mounted at path
+# compression = "none" # none | zstd | gzip for local fs whole blobs
 # bucket = "cachette" # required for type = "s3"
 # region = "us-east-1" # S3 region
 # endpoint = "https://minio.example.org:9000" # custom S3 endpoint (path-style addressing)
@@ -92,8 +106,8 @@ listen = "0.0.0.0:8081" # always-mTLS peer listener
 # seeds = [] # static peer addresses
 # seed_fingerprints = {} # static peer pin map
 # tiebreak = "random" # placement tie-break
-# heartbeat_interval_seconds = 5 # heartbeat cadence
-# peer_timeout_seconds = 15 # peer staleness window
+# heartbeat_interval = 5 # heartbeat cadence
+# peer_timeout = 15 # peer staleness window
 # cert_path = "/etc/cachette/identity" # identity key/cert directory
 
 [log]

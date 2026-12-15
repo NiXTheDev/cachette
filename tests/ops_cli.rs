@@ -118,6 +118,14 @@ fn run_cli(config: &Path, args: &[&str]) -> (i32, String) {
     (output.status.code().unwrap_or(-1), combined)
 }
 
+/// Parse the first JSON document in a combined stdout+stderr capture.
+fn json_output(out: &str) -> serde_json::Value {
+    let start = out
+        .find(['{', '['])
+        .unwrap_or_else(|| panic!("no JSON document in output: {out}"));
+    serde_json::from_str(&out[start..]).unwrap_or_else(|err| panic!("bad JSON: {err}\n{out}"))
+}
+
 /// A free loopback port (bind, read, drop — a tiny race that CI tolerates).
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
@@ -185,6 +193,13 @@ fn verify_exits_zero_then_names_a_corrupted_entry() {
     assert_eq!(code, 0, "intact entry verifies: {out}");
     assert!(out.contains("0 need attention"), "{out}");
 
+    let (code, out) = run_cli(&config, &["verify", "--json"]);
+    assert_eq!(code, 0, "verify --json intact: {out}");
+    let report = json_output(&out);
+    assert_eq!(report["total"], 1, "{out}");
+    assert_eq!(report["bad"], 0, "{out}");
+    assert_eq!(report["entries"][0]["ok"], true, "{out}");
+
     // Flip one byte in the only blob: same size, different content.
     let blob = sole_blob(&data);
     let mut bytes = std::fs::read(&blob).expect("read blob");
@@ -195,6 +210,19 @@ fn verify_exits_zero_then_names_a_corrupted_entry() {
     assert_eq!(code, 1, "corrupt entry fails verify: {out}");
     assert!(out.contains("artifact-key"), "names the entry: {out}");
     assert!(out.contains("digest-mismatch"), "{out}");
+
+    let (code, out) = run_cli(&config, &["verify", "--json"]);
+    assert_eq!(code, 1, "verify --json corrupt: {out}");
+    let report = json_output(&out);
+    assert_eq!(report["bad"], 1, "{out}");
+    assert_eq!(report["entries"][0]["ok"], false, "{out}");
+    assert!(
+        report["entries"][0]["health"]
+            .as_str()
+            .expect("health string")
+            .contains("digest-mismatch"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -278,17 +306,301 @@ fn gc_sweeps_an_old_orphan_blob() {
 }
 
 #[test]
-fn doctor_ok_on_fixture_and_nonzero_on_bad_config() {
+fn cache_export_import_round_trip_and_warm_up() {
+    let src = TestDir::new("export-src");
+    let src_data = data_dir(src.path());
+    seed_entry(&src_data, "default-key", b"first payload");
+    block_on(async {
+        let storage = FsStorage::open_cdc_with_db(&src_data, src_data.join("cachette.db"), None)
+            .expect("open");
+        let tenant = storage.scoped("ci|repo");
+        let stream: ByteStream<'static> = Box::pin(Cursor::new(b"tenant payload".to_vec()));
+        tenant.put_stream("tenant-key", stream).await.expect("put");
+        tenant.finalize("tenant-key").await.expect("finalize");
+    });
+    let src_config = write_config(src.path(), "127.0.0.1:0", false);
+    let archive = src.path().join("archive");
+    let (code, out) = run_cli(
+        &src_config,
+        &["cache", "export", archive.to_str().expect("path")],
+    );
+    assert_eq!(code, 0, "export: {out}");
+    assert!(out.contains("exported 2 entries"), "{out}");
+    assert!(archive.join("manifest.json").is_file());
+
+    let dst = TestDir::new("import-dst");
+    let dst_data = data_dir(dst.path());
+    block_on(async {
+        let _ = FsStorage::open_cdc_with_db(&dst_data, dst_data.join("cachette.db"), None)
+            .expect("open");
+    });
+    let dst_config = write_config(dst.path(), "127.0.0.1:0", false);
+    let archive_arg = archive.to_str().expect("path");
+    let (code, out) = run_cli(&dst_config, &["cache", "import", archive_arg]);
+    assert_eq!(code, 0, "import: {out}");
+    assert!(out.contains("imported 2 entries"), "{out}");
+
+    let (code, out) = run_cli(&dst_config, &["cache", "list", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(json_output(&out).to_string().contains("default-key"));
+    let (code, out) = run_cli(&dst_config, &["cache", "-n", "ci|repo", "list", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(json_output(&out).to_string().contains("tenant-key"));
+
+    let (code, out) = run_cli(&dst_config, &["cache", "import", archive_arg, "--warm-up"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("skipped 2"), "{out}");
+
+    // A tampered payload is refused instead of being imported.
+    let first_payload = std::fs::read_dir(archive.join("payloads"))
+        .expect("payloads")
+        .next()
+        .expect("one payload")
+        .expect("entry")
+        .path();
+    std::fs::write(&first_payload, b"tampered").expect("tamper");
+    let (code, out) = run_cli(&dst_config, &["cache", "import", archive_arg]);
+    assert_ne!(code, 0, "tampered archive must fail: {out}");
+    assert!(out.contains("verification failed"), "{out}");
+}
+
+#[test]
+fn import_rejects_path_traversal_in_a_manifest() {
+    let dir = TestDir::new("traversal");
+    let data = data_dir(dir.path());
+    block_on(async {
+        let _ = FsStorage::open_cdc_with_db(&data, data.join("cachette.db"), None)
+            .expect("open storage");
+    });
+    let archive = dir.path().join("evil-archive");
+    std::fs::create_dir_all(&archive).expect("archive");
+    std::fs::write(
+        archive.join("manifest.json"),
+        r#"{"format":1,"entries":[{"key":"evil","namespace":"","size":4,
+            "created_at":1,"accessed_at":1,"hits":0,
+            "payload":"payloads/../../secret.txt","blake3":"deadbeef"}]}"#,
+    )
+    .expect("manifest");
+    let config = write_config(dir.path(), "127.0.0.1:0", false);
+    let (code, out) = run_cli(
+        &config,
+        &["cache", "import", archive.to_str().expect("path")],
+    );
+    assert_ne!(code, 0, "traversal must be rejected: {out}");
+    assert!(out.contains("escapes export root"), "{out}");
+}
+
+#[test]
+fn maintenance_commands_filter_by_namespace() {
+    let dir = TestDir::new("ns-filter");
+    let data = data_dir(dir.path());
+    block_on(async {
+        let storage =
+            FsStorage::open_cdc_with_db(&data, data.join("cachette.db"), None).expect("open");
+        let stream: ByteStream<'static> = Box::pin(Cursor::new(b"default".to_vec()));
+        storage.put_stream("shared-key", stream).await.expect("put");
+        storage.finalize("shared-key").await.expect("finalize");
+        let tenant = storage.scoped("ci|repo");
+        let stream: ByteStream<'static> = Box::pin(Cursor::new(b"tenant".to_vec()));
+        tenant
+            .put_stream("tenant-key", stream)
+            .await
+            .expect("tenant put");
+        tenant
+            .finalize("tenant-key")
+            .await
+            .expect("tenant finalize");
+    });
+    let config = write_config(dir.path(), "127.0.0.1:0", false);
+
+    let (code, out) = run_cli(&config, &["cache", "list", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let all = json_output(&out);
+    let all = all.as_array().expect("array");
+    assert_eq!(all.len(), 1, "{out}");
+    assert_eq!(
+        all[0]["key"], "shared-key",
+        "default view is the legacy namespace"
+    );
+
+    let (code, out) = run_cli(&config, &["cache", "-n", "ci|repo", "list", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let rows = json_output(&out);
+    let rows = rows.as_array().expect("array");
+    assert_eq!(rows.len(), 1, "{out}");
+    assert_eq!(rows[0]["key"], "tenant-key", "{out}");
+    assert_eq!(rows[0]["namespace"], "ci|repo", "{out}");
+
+    let (code, out) = run_cli(&config, &["cache", "-n", "ci|repo", "list"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("tenant-key"), "{out}");
+    assert!(!out.contains("shared-key"), "{out}");
+
+    let (code, out) = run_cli(&config, &["verify", "--json", "-n", "ci|repo"]);
+    assert_eq!(code, 0, "{out}");
+    let report = json_output(&out);
+    assert_eq!(report["namespace"], "ci|repo", "{out}");
+    assert_eq!(report["total"], 1, "{out}");
+    assert_eq!(report["entries"][0]["key"], "tenant-key", "{out}");
+}
+
+#[test]
+fn cache_list_limit_and_offset_page_the_entries() {
+    let dir = TestDir::new("list-page");
+    let data = data_dir(dir.path());
+    for key in ["a-key", "b-key", "c-key"] {
+        seed_entry(&data, key, b"v");
+    }
+    let config = write_config(dir.path(), "127.0.0.1:0", false);
+
+    let (code, out) = run_cli(
+        &config,
+        &["cache", "list", "--json", "--offset", "1", "--limit", "1"],
+    );
+    assert_eq!(code, 0, "{out}");
+    let rows = json_output(&out);
+    let rows = rows.as_array().expect("array");
+    assert_eq!(rows.len(), 1, "{out}");
+    assert_eq!(rows[0]["key"], "b-key", "{out}");
+
+    let (code, out) = run_cli(&config, &["cache", "list", "--offset", "1", "--limit", "1"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("1 of 3 entries"), "{out}");
+    assert!(!out.contains("a-key"), "{out}");
+    assert!(!out.contains("c-key"), "{out}");
+}
+
+#[test]
+fn cache_retention_preview_lists_candidates_without_deleting() {
+    let dir = TestDir::new("retention");
+    let data = data_dir(dir.path());
+    seed_entry(&data, "cold-key", b"v");
+    let mut body = base_config(dir.path(), "127.0.0.1:0", false);
+    body.push_str("\n[storage.retention.default]\nmin_hits = 1\n");
+    let config = write_config_body(dir.path(), &body);
+
+    let (code, out) = run_cli(&config, &["cache", "retention"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("cold-key"), "{out}");
+    assert!(out.contains("1 retention candidate"), "{out}");
+
+    let (code, out) = run_cli(&config, &["cache", "retention", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let rows = json_output(&out);
+    let rows = rows.as_array().expect("array");
+    assert_eq!(rows.len(), 1, "{out}");
+    assert_eq!(rows[0]["key"], "cold-key", "{out}");
+
+    let (code, out) = run_cli(&config, &["cache", "list", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(json_output(&out).to_string().contains("cold-key"));
+}
+
+#[test]
+fn gc_json_reports_the_full_reap_report() {
+    let dir = TestDir::new("gc-json");
+    let data = data_dir(dir.path());
+    block_on(async {
+        let _ = FsStorage::open_cdc_with_db(&data, data.join("cachette.db"), None)
+            .expect("open storage");
+    });
+    let orphan = data.join("blobs").join(format!("{}.blob", "b".repeat(64)));
+    std::fs::write(&orphan, b"orphan").expect("plant orphan");
+    let old = SystemTime::now() - Duration::from_secs(7200);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&orphan)
+        .expect("open orphan")
+        .set_modified(old)
+        .expect("age orphan");
+
+    let config = write_config(dir.path(), "127.0.0.1:0", false);
+    let (code, out) = run_cli(&config, &["gc", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let report = json_output(&out);
+    assert_eq!(report["orphan_blobs_swept"], 1, "{out}");
+    for field in [
+        "reservations_reaped",
+        "orphan_chunks_swept",
+        "chunk_temps_swept",
+        "zero_ref_chunk_rows_purged",
+        "chunk_locks_swept",
+        "blob_locks_swept",
+    ] {
+        assert!(report.get(field).is_some(), "{field} missing: {out}");
+    }
+}
+
+#[test]
+fn doctor_is_read_only_and_nonzero_on_bad_config() {
     let dir = TestDir::new("doctor");
     let data = data_dir(dir.path());
     seed_entry(&data, "k", b"v");
     let config = write_config(dir.path(), "127.0.0.1:0", false);
+
+    // No identity yet: doctor reports it without generating one, and never
+    // creates identity files, probe files, journals or WAL files of its own.
     let (code, out) = run_cli(&config, &["doctor"]);
     assert_eq!(code, 0, "doctor ok: {out}");
     assert!(out.contains("config: ok"), "{out}");
     assert!(out.contains("data dir: writable"), "{out}");
     assert!(out.contains("sqlite: ok"), "{out}");
-    assert!(out.contains("identity: ok"), "{out}");
+    assert!(out.contains("identity: not generated yet"), "{out}");
+
+    let (code, out) = run_cli(&config, &["doctor", "--json"]);
+    assert_eq!(code, 0, "doctor --json: {out}");
+    let report = json_output(&out);
+    assert_eq!(report["ok"], true, "{out}");
+    let checks = report["checks"].as_array().expect("checks array");
+    let identity = checks
+        .iter()
+        .find(|check| check["name"] == "identity")
+        .expect("identity check");
+    assert_eq!(identity["status"], "info", "{out}");
+    assert!(
+        identity["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("not generated yet"),
+        "{out}"
+    );
+
+    let identity_dir = data.join("identity");
+    let identity_files_exist =
+        || identity_dir.join("key.pem").is_file() || identity_dir.join("cert.pem").is_file();
+    assert!(
+        !identity_files_exist(),
+        "doctor must not generate identity: {out}"
+    );
+    assert!(
+        !std::fs::read_dir(&data)
+            .expect("read fixture")
+            .any(|entry| entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .contains("cachette-doctor")),
+        "doctor must not write probe files: {out}"
+    );
+
+    // Once the identity exists (minted by the explicit `identity` command),
+    // doctor reports its fingerprint and still exits zero.
+    let (code, out) = run_cli(&config, &["identity"]);
+    assert_eq!(code, 0, "mint identity: {out}");
+    let (code, out) = run_cli(&config, &["doctor"]);
+    assert_eq!(code, 0, "doctor with identity: {out}");
+    assert!(out.contains("identity: ok (fingerprint"), "{out}");
+
+    let (code, out) = run_cli(&config, &["doctor", "--json"]);
+    assert_eq!(code, 0, "doctor --json with identity: {out}");
+    let report = json_output(&out);
+    let identity = report["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|check| check["name"] == "identity")
+        .expect("identity check");
+    assert_eq!(identity["status"], "ok", "{out}");
 
     // A bad config never reaches the doctor body: `config::load` fails first.
     let bad = TestDir::new("doctor-bad");

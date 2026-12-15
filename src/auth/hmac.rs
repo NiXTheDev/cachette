@@ -12,8 +12,11 @@ use axum::http::HeaderMap;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+use std::time::Duration;
+
 use crate::auth::AuthPolicy;
 use crate::auth::now_secs;
+use crate::auth::replay::ReplayGuard;
 
 /// `Forgejo-Cache-Repo` — repository path, e.g. `owner/repo`.
 pub const HEADER_REPO: &str = "forgejo-cache-repo";
@@ -25,9 +28,6 @@ pub const HEADER_TS: &str = "forgejo-cache-timestamp";
 pub const HEADER_MAC: &str = "forgejo-cache-mac";
 /// `Forgejo-Cache-WriteIsolationKey` — optional; empty when absent.
 pub const HEADER_WRITE_ISOLATION: &str = "forgejo-cache-writeisolationkey";
-
-/// Clock-skew tolerance for future timestamps (seconds).
-const MAX_FUTURE_SKEW_SECONDS: i64 = 5;
 
 struct Parsed<'a> {
     repo: &'a str,
@@ -45,7 +45,7 @@ fn parse<'a>(policy: &AuthPolicy, headers: &'a HeaderMap) -> Option<Parsed<'a>> 
     let ts = header(headers, HEADER_TS)?.parse::<i64>().ok()?;
     let provided = hex_decode(header(headers, HEADER_MAC)?)?;
     let now = now_secs();
-    if ts > now + MAX_FUTURE_SKEW_SECONDS {
+    if ts > now + policy.hmac_leeway_seconds as i64 {
         return None;
     }
     if policy.hmac_max_age_seconds > 0 && now - ts > policy.hmac_max_age_seconds as i64 {
@@ -68,11 +68,33 @@ fn mac_matches(secret: &str, payload: &str, provided: &[u8]) -> bool {
     mac.verify_slice(provided).is_ok()
 }
 
+fn replay_ttl(policy: &AuthPolicy) -> Duration {
+    Duration::from_secs(
+        policy
+            .hmac_max_age_seconds
+            .max(policy.hmac_leeway_seconds)
+            .max(1),
+    )
+}
+
+fn replay_key(parsed: &Parsed<'_>) -> String {
+    let mac: String = parsed
+        .provided
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!(
+        "{}>{}>{}>{}>{}",
+        parsed.repo, parsed.run, parsed.ts, parsed.isolation, mac
+    )
+}
+
 /// Verify the Forgejo HMAC headers against `policy.secret` (legacy path).
 ///
-/// Fails closed: any missing header, unparseable timestamp, bad hex, or MAC
-/// mismatch rejects the request. A missing `auth.secret` rejects everything.
-pub fn verify(policy: &AuthPolicy, headers: &HeaderMap) -> bool {
+/// Fails closed: any missing header, unparseable timestamp, bad hex, MAC
+/// mismatch, or a replayed header tuple rejects the request. A missing
+/// `auth.secret` rejects everything.
+pub fn verify(policy: &AuthPolicy, headers: &HeaderMap, replay: &ReplayGuard) -> bool {
     let Some(parsed) = parse(policy, headers) else {
         return false;
     };
@@ -80,23 +102,30 @@ pub fn verify(policy: &AuthPolicy, headers: &HeaderMap) -> bool {
         "{}>{}>{}>{}",
         parsed.repo, parsed.run, parsed.ts, parsed.isolation
     );
-    policy
+    let ok = policy
         .secret
         .as_deref()
-        .is_some_and(|secret| mac_matches(secret, &payload, &parsed.provided))
+        .is_some_and(|secret| mac_matches(secret, &payload, &parsed.provided));
+    ok && replay.accept(replay_key(&parsed), replay_ttl(policy))
 }
 
 /// v1.3: verify against every configured forge secret and return the forge
 /// plus the signed repository as tenant. The first matching secret wins.
 #[must_use]
-pub fn verify_tenant(policy: &AuthPolicy, headers: &HeaderMap) -> Option<(String, String)> {
+pub fn verify_tenant(
+    policy: &AuthPolicy,
+    headers: &HeaderMap,
+    replay: &ReplayGuard,
+) -> Option<(String, String)> {
     let parsed = parse(policy, headers)?;
     let payload = format!(
         "{}>{}>{}>{}",
         parsed.repo, parsed.run, parsed.ts, parsed.isolation
     );
     for (forge, secret) in &policy.forge_hmac_secrets {
-        if mac_matches(secret, &payload, &parsed.provided) {
+        if mac_matches(secret, &payload, &parsed.provided)
+            && replay.accept(replay_key(&parsed), replay_ttl(policy))
+        {
             return Some((forge.clone(), parsed.repo.to_owned()));
         }
     }
@@ -181,7 +210,14 @@ mod tests {
             HeaderValue::from_static("owner/repo"),
         );
         headers.insert(HEADER_MAC, HeaderValue::from_str(&mac).unwrap());
-        assert!(verify(&policy, &headers), "freshly minted MAC verifies");
+        assert!(
+            verify(
+                &policy,
+                &headers,
+                &crate::auth::replay::ReplayGuard::default()
+            ),
+            "freshly minted MAC verifies"
+        );
 
         // A read-scope token (no isolation header) also verifies.
         let read_mac = mint("super-secret-key-16", "owner/repo", 42, ts, "");
@@ -190,11 +226,25 @@ mod tests {
         read_headers.insert(HEADER_RUN, HeaderValue::from_static("42"));
         read_headers.insert(HEADER_TS, HeaderValue::from_str(&ts.to_string()).unwrap());
         read_headers.insert(HEADER_MAC, HeaderValue::from_str(&read_mac).unwrap());
-        assert!(verify(&policy, &read_headers), "read-scope MAC verifies");
+        assert!(
+            verify(
+                &policy,
+                &read_headers,
+                &crate::auth::replay::ReplayGuard::default()
+            ),
+            "read-scope MAC verifies"
+        );
 
         // Tampering with the run invalidates it.
         headers.insert(HEADER_RUN, HeaderValue::from_static("43"));
-        assert!(!verify(&policy, &headers), "changed run rejects");
+        assert!(
+            !verify(
+                &policy,
+                &headers,
+                &crate::auth::replay::ReplayGuard::default()
+            ),
+            "changed run rejects"
+        );
     }
 
     #[test]
@@ -231,7 +281,11 @@ mod tests {
         headers.insert(HEADER_TS, HeaderValue::from_str(&ts.to_string()).unwrap());
         headers.insert(HEADER_MAC, HeaderValue::from_str(&mac).unwrap());
         assert_eq!(
-            verify_tenant(&policy, &headers),
+            verify_tenant(
+                &policy,
+                &headers,
+                &crate::auth::replay::ReplayGuard::default()
+            ),
             Some((String::from("other"), String::from("owner/repo")))
         );
     }

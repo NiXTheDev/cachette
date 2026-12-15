@@ -67,12 +67,21 @@ pub enum Command {
         /// Storage instance to operate on (default: `default`).
         #[arg(long, value_name = "name")]
         storage: Option<String>,
+        /// Restrict to one resolved namespace (e.g. `ci|repo`).
+        #[arg(short = 'n', long, value_name = "ns")]
+        namespace: Option<String>,
+        /// Emit one JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect or prune cached entries (offline; takes the data-dir lock).
     Cache {
         /// Storage instance to operate on (default: `default`).
         #[arg(long, value_name = "name")]
         storage: Option<String>,
+        /// Restrict to one resolved namespace (e.g. `ci|repo`).
+        #[arg(short = 'n', long, value_name = "ns")]
+        namespace: Option<String>,
         /// `list` or `prune`.
         #[command(subcommand)]
         action: CacheCommand,
@@ -82,12 +91,22 @@ pub enum Command {
         /// Storage instance to operate on (default: `default`).
         #[arg(long, value_name = "name")]
         storage: Option<String>,
+        /// Restrict to one resolved namespace (e.g. `ci|repo`).
+        #[arg(short = 'n', long, value_name = "ns")]
+        namespace: Option<String>,
+        /// Emit one JSON document instead of human-readable lines.
+        #[arg(long)]
+        json: bool,
     },
     /// Check config, data dir, SQLite, identity, seeds, and disk headroom, or
     /// migrate a v1.2 config/data layout to v1.3.
     Doctor {
         #[command(subcommand)]
         action: Option<DoctorCommand>,
+        /// Emit one JSON document instead of human-readable lines. Global so
+        /// `doctor migrate <file> --json` parses too (migrate ignores it).
+        #[arg(long, global = true)]
+        json: bool,
     },
     /// Offline control-plane state migration and restore.
     State {
@@ -119,6 +138,8 @@ pub enum Command {
 pub enum ConfigCommand {
     /// Print the complete generated example config.
     Example,
+    /// Print the README config table generated from the schema.
+    Table,
 }
 
 /// `cachette doctor <action>`.
@@ -169,9 +190,7 @@ pub enum StateCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Convert the legacy hashed payload layout to the v1.3 hierarchy.
-    /// Hidden until the conversion lands in 1.4.0.
-    #[command(hide = true)]
+    /// Convert the hashed payload tree to tenant-scoped blob/part directories
     Layout {
         #[arg(long = "confirm", value_name = "action")]
         confirm: Option<String>,
@@ -211,6 +230,12 @@ pub enum CacheCommand {
         /// Emit a JSON array instead of one line per entry.
         #[arg(long)]
         json: bool,
+        /// Skip this many entries after sorting by key.
+        #[arg(long, value_name = "n")]
+        offset: Option<usize>,
+        /// Show at most this many entries.
+        #[arg(long, value_name = "n")]
+        limit: Option<usize>,
     },
     /// Delete entries not accessed within `--older-than` (e.g. 7d, 12h, 30m).
     Prune {
@@ -220,6 +245,27 @@ pub enum CacheCommand {
         /// Print what would be deleted without deleting anything.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Export the instance to a verified manifest directory.
+    Export {
+        /// Target directory (must not exist).
+        #[arg(value_name = "dir")]
+        path: std::path::PathBuf,
+    },
+    /// Import a previously exported manifest directory.
+    Import {
+        /// Directory holding manifest.json and payloads/.
+        #[arg(value_name = "dir")]
+        path: std::path::PathBuf,
+        /// Only add entries whose key is absent; keep existing ones intact.
+        #[arg(long)]
+        warm_up: bool,
+    },
+    /// Preview the rows the configured retention rules would reclaim.
+    Retention {
+        /// Emit a JSON array instead of one line per candidate.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -243,6 +289,14 @@ pub enum TokenCommand {
         /// `hmac` or `buildx-jwt`; omitted means `hmac` with the flags above.
         #[command(subcommand)]
         kind: Option<MintKind>,
+    },
+    /// List registered dynamic bearer tokens (digests masked).
+    List,
+    /// Revoke one dynamic token, or all of them with --all.
+    Revoke {
+        token: Option<String>,
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -386,15 +440,36 @@ mod tests {
     fn ops_subcommands_parse() {
         assert_eq!(
             Cli::try_parse_from(["cachette", "verify"]).unwrap().command,
-            Some(Command::Verify { storage: None })
+            Some(Command::Verify {
+                storage: None,
+                namespace: None,
+                json: false
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["cachette", "verify", "-n", "ci|repo"])
+                .unwrap()
+                .command,
+            Some(Command::Verify {
+                storage: None,
+                namespace: Some(String::from("ci|repo")),
+                json: false
+            })
         );
         assert_eq!(
             Cli::try_parse_from(["cachette", "gc"]).unwrap().command,
-            Some(Command::Gc { storage: None })
+            Some(Command::Gc {
+                storage: None,
+                namespace: None,
+                json: false
+            })
         );
         assert_eq!(
             Cli::try_parse_from(["cachette", "doctor"]).unwrap().command,
-            Some(Command::Doctor { action: None })
+            Some(Command::Doctor {
+                action: None,
+                json: false
+            })
         );
         assert_eq!(
             Cli::try_parse_from(["cachette", "cache", "list", "--json"])
@@ -402,7 +477,54 @@ mod tests {
                 .command,
             Some(Command::Cache {
                 storage: None,
-                action: CacheCommand::List { json: true }
+                namespace: None,
+                action: CacheCommand::List {
+                    json: true,
+                    offset: None,
+                    limit: None,
+                }
+            })
+        );
+        assert_eq!(
+            Cli::try_parse_from(["cachette", "cache", "list", "--offset", "2", "--limit", "5"])
+                .unwrap()
+                .command,
+            Some(Command::Cache {
+                storage: None,
+                namespace: None,
+                action: CacheCommand::List {
+                    json: false,
+                    offset: Some(2),
+                    limit: Some(5),
+                }
+            })
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["cachette", "cache", "export", "archive"])
+                .unwrap()
+                .command,
+            Some(Command::Cache {
+                action: CacheCommand::Export { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["cachette", "cache", "import", "archive", "--warm-up"])
+                .unwrap()
+                .command,
+            Some(Command::Cache {
+                action: CacheCommand::Import { warm_up: true, .. },
+                ..
+            })
+        ));
+        assert_eq!(
+            Cli::try_parse_from(["cachette", "cache", "retention", "--json"])
+                .unwrap()
+                .command,
+            Some(Command::Cache {
+                storage: None,
+                namespace: None,
+                action: CacheCommand::Retention { json: true }
             })
         );
         assert_eq!(
@@ -411,6 +533,7 @@ mod tests {
                 .command,
             Some(Command::Cache {
                 storage: None,
+                namespace: None,
                 action: CacheCommand::Prune {
                     older_than: String::from("7d"),
                     dry_run: false,

@@ -60,7 +60,7 @@ fn hmac_token_is_rejected_after_secret_reload() {
     // A token minted against the pre-reload secret verifies.
     let before = hmac_headers("old-secret-at-least-16", "owner/repo", 42, now());
     assert!(
-        hmac::verify(&state.auth(), &before),
+        hmac::verify(&state.auth(), &before, &state.replay),
         "token minted before the reload must verify"
     );
 
@@ -74,12 +74,12 @@ fn hmac_token_is_rejected_after_secret_reload() {
 
     // The pre-reload token is now rejected; a freshly minted one is accepted.
     assert!(
-        !hmac::verify(&state.auth(), &before),
+        !hmac::verify(&state.auth(), &before, &state.replay),
         "token minted before the reload must be rejected afterwards"
     );
     let after = hmac_headers("new-secret-at-least-16", "owner/repo", 42, now());
     assert!(
-        hmac::verify(&state.auth(), &after),
+        hmac::verify(&state.auth(), &after, &state.replay),
         "token minted against the new secret must verify"
     );
 }

@@ -958,30 +958,41 @@ mod tests {
         let kid_a = rsa().kid;
         let server = spawn_jwks_server(&jwks_doc(&[kid_a.as_str()])).await;
         let cache = warm_boot(&server, &kid_a).await;
-        // warm_boot polls may already have stamped (and fetched for) this
-        // issuer; clear the stamps so the burst below starts from a clean
-        // singleflight window and the count is deterministic.
+        // warm_boot's first lazy poll can still be in flight when it reports
+        // the key cached. Drain it before counting hits so a late boot fetch
+        // cannot be mistaken for one from the burst below.
+        quiesce(&server).await;
+        // Clear the stamps so the burst starts from a clean singleflight
+        // window and the count is deterministic.
         cache.reset_throttle_for_tests();
         let hits_before_burst = server.hits();
 
         // 24 concurrent misses on one unknown kid must produce exactly one
         // lazy fetch: the first miss stamps the issuer, the other 23 fall
         // inside the spacing window and stay silent.
+        let mut tasks = Vec::with_capacity(24);
         for _ in 0..24 {
             let source = Arc::clone(&cache);
-            tokio::spawn(async move {
+            tasks.push(tokio::spawn(async move {
                 let _ = source.key(ISSUER, "unknown-kid-1");
-            });
+            }));
         }
-        // Let the burst start and the spawned fetch complete.
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Wait on an observable condition with a bounded deadline instead of
+        // a fixed sleep; the test is stable on a loaded runner.
+        assert!(
+            wait_until(Duration::from_secs(3), || server.hits() > hits_before_burst).await,
+            "the burst must trigger a lazy fetch"
+        );
+        for task in tasks {
+            task.await.expect("miss task completed");
+        }
         assert_eq!(
             server.hits(),
             hits_before_burst + 1,
             "the burst of misses must produce exactly one lazy fetch"
         );
         // ... and nothing else inside the spacing window.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        quiesce(&server).await;
         assert_eq!(server.hits(), hits_before_burst + 1);
 
         server.cleanup();

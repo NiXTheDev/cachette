@@ -104,6 +104,7 @@ async fn fixture_state() -> AppState {
         mode: AuthMode::Bearer,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![TOKEN.to_owned()],
         cluster_enabled: false,
     });
@@ -123,6 +124,7 @@ async fn sized_state(max_size: u64) -> (AppState, Arc<MemoryStorage>) {
         mode: AuthMode::Bearer,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![TOKEN.to_owned()],
         cluster_enabled: false,
     });
@@ -139,6 +141,7 @@ async fn hmac_state(cluster_enabled: bool) -> AppState {
         mode: AuthMode::Hmac,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: Vec::new(),
         cluster_enabled,
     });
@@ -311,6 +314,93 @@ async fn download_without_range_returns_200_full_body() {
 }
 
 #[tokio::test]
+async fn capability_revocation_requires_admin_auth() {
+    let app = routes::router(fixture_state().await);
+    let body = || {
+        json_body(serde_json::json!({
+            "path": "/_apis/artifactcache/artifacts/x",
+            "id": "x",
+            "exp": now_secs() + 900,
+        }))
+    };
+    for token in [None, Some(TOKEN)] {
+        let reply = call(
+            &app,
+            "POST",
+            "/_internal/urls/revoke",
+            token,
+            &[("content-type", "application/json")],
+            body(),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{token:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_capability_url_is_refused_without_rotating_the_secret() {
+    let app = routes::router(fixture_state().await);
+    let url = signed_url(FIXTURE_KEY);
+    assert_eq!(
+        call(&app, "GET", &url, Some(TOKEN), &[], Body::empty())
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // Revoke the exact (path, id, exp) triple the URL was minted over.
+    let (path, query) = url.split_once('?').expect("signed query");
+    let value = |key: &str| -> String {
+        query
+            .split('&')
+            .find_map(|part| part.strip_prefix(&format!("{key}=")))
+            .expect("query field")
+            .to_owned()
+    };
+    let exp: i64 = value("exp").parse().expect("exp");
+    let reply = call(
+        &app,
+        "POST",
+        "/_internal/urls/revoke",
+        Some(SECRET),
+        &[("content-type", "application/json")],
+        json_body(serde_json::json!({
+            "path": path,
+            "id": value("id"),
+            "exp": exp,
+        })),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "revoke succeeded");
+
+    let denied = call(&app, "GET", &url, Some(TOKEN), &[], Body::empty()).await;
+    assert_eq!(
+        denied.status,
+        StatusCode::FORBIDDEN,
+        "revoked URL must be forbidden"
+    );
+    // A different URL (later expiry) for the same key is untouched.
+    let other = urls::mint(
+        &format!("/_apis/artifactcache/artifacts/{FIXTURE_KEY}"),
+        FIXTURE_KEY,
+        SECRET,
+        900,
+        now_secs() + 1,
+        "",
+    );
+    let other_url = format!(
+        "/_apis/artifactcache/artifacts/{FIXTURE_KEY}{}",
+        other.query()
+    );
+    assert_eq!(
+        call(&app, "GET", &other_url, Some(TOKEN), &[], Body::empty())
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn download_with_range_returns_206_slice_and_content_range() {
     let app = routes::router(fixture_state().await);
     let reply = call(
@@ -469,6 +559,91 @@ async fn reserve_of_incomplete_key_returns_200_not_409() {
 }
 
 #[tokio::test]
+async fn re_reserve_resumes_the_same_cache_id_and_keeps_staged_chunks() {
+    let (state, dir) = fs_state().await;
+    let app = routes::router(state);
+    let first = reserve(&app, "resume-key", "2").await;
+    let chunk = patch(&app, &first, 0, 3, 4, 0xAA).await;
+    assert_eq!(chunk.status, StatusCode::NO_CONTENT);
+    let before = chunk_sizes(dir.path(), &first);
+    assert_eq!(before, vec![(0, 4)]);
+
+    let again = reserve(&app, "resume-key", "2").await;
+    assert_eq!(again, first, "a re-reserve resumes the open reservation");
+    assert_eq!(
+        chunk_sizes(dir.path(), &again),
+        before,
+        "staged chunks survived"
+    );
+
+    let committed = commit(&app, &again, 4).await;
+    assert_eq!(committed.status, StatusCode::NO_CONTENT);
+    // A completed reservation is a duplicate, never resumable.
+    let third = call(
+        &app,
+        "POST",
+        "/_apis/artifactcache/caches",
+        Some(TOKEN),
+        &[("content-type", "application/json")],
+        json_body(serde_json::json!({"key": "resume-key", "version": "2"})),
+    )
+    .await;
+    assert_eq!(third.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn read_time_digest_verification_refuses_corrupted_full_downloads() {
+    async fn scenario(verify: bool) -> StatusCode {
+        let (state, dir) = fs_state().await;
+        state.with_cache_limits(|limits| limits.verify_digest_on_read = verify);
+        let app = routes::router(state);
+        let id = reserve(&app, "digest-key", "v1").await;
+        let payload = b"known bytes";
+        let end = payload.len() as u64 - 1;
+        assert_eq!(
+            patch(&app, &id, 0, end, payload.len(), 0xAA).await.status,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            commit(&app, &id, payload.len() as u64).await.status,
+            StatusCode::NO_CONTENT
+        );
+
+        let mut blobs = std::fs::read_dir(dir.path().join("blobs"))
+            .expect("blobs dir")
+            .map(|entry| entry.expect("entry").path())
+            .collect::<Vec<_>>();
+        assert_eq!(blobs.len(), 1, "one published blob");
+        let blob = blobs.remove(0);
+        let mut bytes = std::fs::read(&blob).expect("read blob");
+        bytes[0] ^= 0xff;
+        std::fs::write(&blob, &bytes).expect("corrupt blob");
+
+        let reply = call(
+            &app,
+            "GET",
+            &signed_url("digest-key"),
+            Some(TOKEN),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        reply.status
+    }
+
+    assert_eq!(
+        scenario(true).await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "opt-in verification refuses a corrupted full download"
+    );
+    assert_eq!(
+        scenario(false).await,
+        StatusCode::OK,
+        "verification is opt-in"
+    );
+}
+
+#[tokio::test]
 async fn reserved_entry_is_invisible_to_find_until_commit() {
     let app = routes::router(fixture_state().await);
     let reserve = call(
@@ -599,6 +774,7 @@ async fn fs_state() -> (AppState, TempDir) {
         mode: AuthMode::Bearer,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![TOKEN.to_owned()],
         cluster_enabled: false,
     });
@@ -615,6 +791,7 @@ async fn fs_state_with_fs() -> (AppState, Arc<FsStorage>, TempDir) {
         mode: AuthMode::Bearer,
         secret: Some(SECRET.to_owned()),
         hmac_max_age_seconds: 600,
+        hmac_leeway_seconds: 5,
         static_tokens: vec![TOKEN.to_owned()],
         cluster_enabled: false,
     });

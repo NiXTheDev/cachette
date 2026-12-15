@@ -86,7 +86,13 @@ pub async fn upload(
     let path = format!("/v2/upload/{entry_id}");
     let policy = state.auth();
     let secret = super::signing_secret(&policy);
-    let namespace = match urls::validate(&query, &path, secret, auth::now_secs()) {
+    let namespace = match urls::validate_with(
+        &query,
+        &path,
+        secret,
+        auth::now_secs(),
+        &state.url_revocations,
+    ) {
         Ok(resolved) => resolved,
         Err(err) => return ApiError::from(err).into_response(),
     };

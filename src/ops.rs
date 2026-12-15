@@ -13,6 +13,7 @@
 //! but it cannot tell an operator "a server is running here"; the lock file can.
 
 pub mod migrate;
+pub mod transfer;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -127,11 +128,33 @@ impl Drop for DataDirLock {
 pub fn run(command: &Command, config: &Config) -> Result<i32, Box<dyn Error>> {
     match command {
         Command::Identity { action } => identity(action.as_ref(), config),
-        Command::Verify { storage } => block_on(verify(config, storage.as_deref())),
-        Command::Cache { action, storage } => block_on(cache(action, config, storage.as_deref())),
-        Command::Gc { storage } => block_on(gc(config, storage.as_deref())),
-        Command::Doctor { action } => match action {
-            None => block_on(doctor(config)),
+        Command::Verify {
+            storage,
+            namespace,
+            json,
+        } => block_on(verify(
+            config,
+            storage.as_deref(),
+            namespace.as_deref(),
+            *json,
+        )),
+        Command::Cache {
+            action,
+            storage,
+            namespace,
+        } => block_on(cache(
+            action,
+            config,
+            storage.as_deref(),
+            namespace.as_deref(),
+        )),
+        Command::Gc {
+            storage,
+            namespace,
+            json,
+        } => block_on(gc(config, storage.as_deref(), namespace.as_deref(), *json)),
+        Command::Doctor { action, json } => match action {
+            None => block_on(doctor(config, *json)),
             Some(DoctorCommand::Migrate {
                 file,
                 let_me_edit,
@@ -183,6 +206,10 @@ pub fn run(command: &Command, config: &Config) -> Result<i32, Box<dyn Error>> {
                 print!("{}", crate::config::example::render_example());
                 Ok(0)
             }
+            ConfigCommand::Table => {
+                print!("{}", crate::config::example::render_config_table());
+                Ok(0)
+            }
         },
         Command::Token { action } => token(action, config),
         Command::Cluster { action } => block_on(cluster_command(action, config)),
@@ -209,21 +236,28 @@ fn open_named_storage(
             )
         })?;
     let blob = crate::storage::blob::from_config(instance)?;
+    let compression = instance
+        .compression
+        .as_deref()
+        .and_then(crate::storage::codec::Compression::parse)
+        .unwrap_or_default();
     if readonly {
-        return FsStorage::open_readonly_instance_with_store(
+        return Ok(FsStorage::open_readonly_instance_with_store(
             &instance.path,
             &config.data_path,
             blob,
             instance.name.clone(),
-        );
+        )?
+        .with_compression(compression));
     }
-    FsStorage::open_instance_with_store(
+    Ok(FsStorage::open_instance_with_store(
         &instance.path,
         &config.data_path,
         None,
         blob,
         instance.name.clone(),
-    )
+    )?
+    .with_compression(compression))
 }
 
 /// Build a small current-thread runtime for the async ops bodies (the server's
@@ -283,16 +317,42 @@ fn acquire(dir: &Path) -> Result<DataDirLock, i32> {
 
 /// `cachette verify` — recompute every published entry's digest (plan task 50)
 /// and report the ones that no longer match. Non-zero exit on any finding.
-async fn verify(config: &Config, storage_name: Option<&str>) -> Result<i32, Box<dyn Error>> {
+async fn verify(
+    config: &Config,
+    storage_name: Option<&str>,
+    namespace: Option<&str>,
+    json: bool,
+) -> Result<i32, Box<dyn Error>> {
     // Read-only: WAL readers can inspect the live index while the server runs.
     let storage = open_named_storage(config, storage_name, true)?;
+    let storage = namespace.map(|ns| storage.scoped(ns)).unwrap_or(storage);
     let reports = storage.verify_all()?;
-    let mut bad = 0usize;
+    let bad = reports.iter().filter(|report| !report.is_ok()).count();
+    if json {
+        let entries: Vec<VerifyEntryJson<'_>> = reports
+            .iter()
+            .map(|report| VerifyEntryJson {
+                key: &report.key,
+                size: report.size,
+                health: health_label(&report.health),
+                ok: report.is_ok(),
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&VerifyJson {
+                namespace,
+                total: reports.len(),
+                bad,
+                entries,
+            })?
+        );
+        return Ok(if bad == 0 { 0 } else { FAILED });
+    }
     for report in &reports {
         if report.is_ok() {
             continue;
         }
-        bad += 1;
         println!(
             "{}: {} (size={})",
             report.key,
@@ -307,6 +367,23 @@ async fn verify(config: &Config, storage_name: Option<&str>) -> Result<i32, Box<
         bad
     );
     Ok(if bad == 0 { 0 } else { FAILED })
+}
+
+/// Serializable shape of `verify --json`.
+#[derive(serde::Serialize)]
+struct VerifyJson<'a> {
+    namespace: Option<&'a str>,
+    total: usize,
+    bad: usize,
+    entries: Vec<VerifyEntryJson<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct VerifyEntryJson<'a> {
+    key: &'a str,
+    size: u64,
+    health: String,
+    ok: bool,
 }
 
 /// Human label for an [`EntryHealth`] verdict.
@@ -333,11 +410,13 @@ async fn cache(
     action: &CacheCommand,
     config: &Config,
     storage_name: Option<&str>,
+    namespace: Option<&str>,
 ) -> Result<i32, Box<dyn Error>> {
     // Listing and dry-run pruning only read the WAL snapshot, so they work
     // while the server is running. Real pruning still needs the data-dir lock.
     let readonly = matches!(action, CacheCommand::List { .. })
-        || matches!(action, CacheCommand::Prune { dry_run: true, .. });
+        || matches!(action, CacheCommand::Prune { dry_run: true, .. })
+        || matches!(action, CacheCommand::Retention { .. });
     let _lock = if readonly {
         None
     } else {
@@ -347,13 +426,25 @@ async fn cache(
         }
     };
     let storage = open_named_storage(config, storage_name, readonly)?;
+    let storage = namespace.map(|ns| storage.scoped(ns)).unwrap_or(storage);
     match action {
-        CacheCommand::List { json } => {
+        CacheCommand::List {
+            json,
+            offset,
+            limit,
+        } => {
             let entries = storage.list().await?;
+            let total = entries.len();
+            let selected: Vec<_> = entries
+                .iter()
+                .skip(offset.unwrap_or(0))
+                .take(limit.unwrap_or(usize::MAX))
+                .collect();
             if *json {
-                let rows: Vec<EntryJson<'_>> = entries
+                let rows: Vec<EntryJson<'_>> = selected
                     .iter()
                     .map(|entry| EntryJson {
+                        namespace,
                         key: entry.key.as_str(),
                         size: entry.size,
                         created_at: entry.created_at,
@@ -366,13 +457,17 @@ async fn cache(
                     "{:<48} {:>12} {:>12} {:>12}",
                     "key", "size", "created", "accessed"
                 );
-                for entry in &entries {
+                for entry in &selected {
                     println!(
                         "{:<48} {:>12} {:>12} {:>12}",
                         entry.key, entry.size, entry.created_at, entry.accessed_at
                     );
                 }
-                println!("{} entr{}", entries.len(), plural(entries.len()));
+                if selected.len() == total {
+                    println!("{} entr{}", total, plural(total));
+                } else {
+                    println!("{} of {} entr{}", selected.len(), total, plural(total));
+                }
             }
             Ok(0)
         }
@@ -413,12 +508,66 @@ async fn cache(
             );
             Ok(0)
         }
+        CacheCommand::Export { path } => {
+            let count = crate::ops::transfer::export(&storage, path, namespace).await?;
+            println!("exported {count} entries to {}", path.display());
+            Ok(0)
+        }
+        CacheCommand::Import { path, warm_up } => {
+            let (imported, skipped) =
+                crate::ops::transfer::import(&storage, path, *warm_up, namespace).await?;
+            println!("imported {imported} entries, skipped {skipped}");
+            Ok(0)
+        }
+        CacheCommand::Retention { json } => {
+            let retention = crate::config::runtime_retention(config)?;
+            let mut candidates =
+                crate::storage::eviction::retention_candidates(&storage, &retention).await?;
+            // Preview the same policy the periodic sweep applies: `none`
+            // never deletes, and `-n` restricts the preview to one tenant.
+            if config.cache.eviction == crate::config::Eviction::None {
+                candidates.clear();
+            }
+            if let Some(filter) = namespace {
+                candidates.retain(|(candidate, _, _)| candidate == filter);
+            }
+            if *json {
+                let rows: Vec<RetentionJson<'_>> = candidates
+                    .iter()
+                    .map(|(namespace, key, size)| RetentionJson {
+                        namespace,
+                        key,
+                        size: *size,
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for (namespace, key, size) in &candidates {
+                    println!("{namespace}: {key} ({size} bytes)");
+                }
+                println!(
+                    "{} retention candidate{}",
+                    candidates.len(),
+                    if candidates.len() == 1 { "" } else { "s" }
+                );
+            }
+            Ok(0)
+        }
     }
+}
+
+/// Serializable row for `cache retention --json`.
+#[derive(serde::Serialize)]
+struct RetentionJson<'a> {
+    namespace: &'a str,
+    key: &'a str,
+    size: u64,
 }
 
 /// Serializable entry row for `cache --json`.
 #[derive(serde::Serialize)]
 struct EntryJson<'a> {
+    namespace: Option<&'a str>,
     key: &'a str,
     size: u64,
     created_at: u64,
@@ -427,85 +576,190 @@ struct EntryJson<'a> {
 
 /// `cachette gc` — one reservation-reaper + orphan-sweep pass (plan task 34's
 /// [`Reaper`]) then exit.
-async fn gc(config: &Config, storage_name: Option<&str>) -> Result<i32, Box<dyn Error>> {
+async fn gc(
+    config: &Config,
+    storage_name: Option<&str>,
+    namespace: Option<&str>,
+    json: bool,
+) -> Result<i32, Box<dyn Error>> {
     let _lock = match acquire(&config.state_dir()) {
         Ok(lock) => lock,
         Err(code) => return Ok(code),
     };
     let storage = open_named_storage(config, storage_name, false)?;
+    let storage = namespace.map(|ns| storage.scoped(ns)).unwrap_or(storage);
     let reaper = Reaper::new(Duration::from_secs(config.cache.reservation_ttl_seconds));
     let report = reaper.sweep_once(&storage).await?;
-    println!("reservations_reaped: {}", report.reservations_reaped);
-    println!("orphan_blobs_swept: {}", report.orphan_blobs_swept);
-    println!("chunk_locks_swept: {}", report.chunk_locks_swept);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&GcJson {
+                namespace,
+                reservations_reaped: report.reservations_reaped,
+                orphan_blobs_swept: report.orphan_blobs_swept,
+                orphan_chunks_swept: report.orphan_chunks_swept,
+                chunk_temps_swept: report.chunk_temps_swept,
+                zero_ref_chunk_rows_purged: report.zero_ref_chunk_rows_purged,
+                chunk_locks_swept: report.chunk_locks_swept,
+                blob_locks_swept: report.blob_locks_swept,
+            })?
+        );
+    } else {
+        println!("reservations_reaped: {}", report.reservations_reaped);
+        println!("orphan_blobs_swept: {}", report.orphan_blobs_swept);
+        println!("chunk_locks_swept: {}", report.chunk_locks_swept);
+    }
     Ok(0)
+}
+
+/// Serializable shape of `gc --json`.
+#[derive(serde::Serialize)]
+struct GcJson<'a> {
+    namespace: Option<&'a str>,
+    reservations_reaped: u64,
+    orphan_blobs_swept: u64,
+    orphan_chunks_swept: u64,
+    chunk_temps_swept: u64,
+    zero_ref_chunk_rows_purged: u64,
+    chunk_locks_swept: u64,
+    blob_locks_swept: u64,
 }
 
 /// `cachette doctor` — read-only health check of config, storage, SQLite,
 /// identity, seeds, and disk headroom (plan task 46). Non-zero exit if any
 /// check fails; the config itself was already parsed + validated by
 /// [`crate::config::load`] before this runs.
-async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
+async fn doctor(config: &Config, json: bool) -> Result<i32, Box<dyn Error>> {
+    let mut checks: Vec<DoctorCheck> = Vec::new();
     let mut failures = 0usize;
-    let path = &config.storage.fs.path;
-    println!("config: ok");
-
-    // Data directory writable.
-    match probe_writable(path) {
-        Ok(()) => println!("data dir: writable ({})", path.display()),
-        Err(err) => {
+    let mut add = |name: String, status: &'static str, detail: String| {
+        if status == "fail" {
             failures += 1;
-            println!("data dir: NOT writable ({}): {err}", path.display());
+        }
+        checks.push(DoctorCheck {
+            name,
+            status,
+            detail,
+        });
+    };
+
+    let path = &config.storage.fs.path;
+    add(String::from("config"), "ok", String::from("ok"));
+
+    // Probe the control directory and every payload root without creating or
+    // writing anything: doctor is safe to run against a live server's tree.
+    // A missing directory is the normal pre-first-boot state, not a failure.
+    let state_dir = config.state_dir();
+    match probe_path(&state_dir) {
+        Ok(()) => add(
+            String::from("data dir"),
+            "ok",
+            format!("writable ({})", state_dir.display()),
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => add(
+            String::from("data dir"),
+            "info",
+            format!("not created yet ({})", state_dir.display()),
+        ),
+        Err(err) => add(
+            String::from("data dir"),
+            "fail",
+            format!("NOT writable ({}): {err}", state_dir.display()),
+        ),
+    }
+    for instance in &config.storage.instances {
+        let name = format!("payload root {}", instance.name);
+        match probe_path(&instance.path) {
+            Ok(()) => add(
+                name,
+                "ok",
+                format!("writable ({})", instance.path.display()),
+            ),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => add(
+                name,
+                "info",
+                format!("not created yet ({})", instance.path.display()),
+            ),
+            Err(err) => add(
+                name,
+                "fail",
+                format!("NOT writable ({}): {err}", instance.path.display()),
+            ),
         }
     }
 
     // SQLite: `PRAGMA integrity_check` + accounted bytes (read-only queries).
     let db = config.data_path.clone();
     match sqlite_report(&db) {
-        Ok((true, used, true)) => println!("sqlite: ok ({} bytes accounted)", used),
-        Ok((_, _, false)) => println!("sqlite: not initialized (created on first boot)"),
-        Ok((false, _, true)) => {
-            failures += 1;
-            println!("sqlite: integrity_check FAILED");
-        }
-        Err(err) => {
-            failures += 1;
-            println!("sqlite: unreadable: {err}");
-        }
+        Ok((true, used, true)) => add(
+            String::from("sqlite"),
+            "ok",
+            format!("ok ({used} bytes accounted)"),
+        ),
+        Ok((_, _, false)) => add(
+            String::from("sqlite"),
+            "info",
+            String::from("not initialized (created on first boot)"),
+        ),
+        Ok((false, _, true)) => add(
+            String::from("sqlite"),
+            "fail",
+            String::from("integrity_check FAILED"),
+        ),
+        Err(err) => add(String::from("sqlite"), "fail", format!("unreadable: {err}")),
     }
 
-    // Identity: present (generated on first boot) + fingerprint.
-    match Identity::load_or_generate(
-        &config.cert_path(),
-        config.cluster.node_id.as_deref(),
-        config.cluster.advertise_addr.as_deref(),
-    ) {
-        Ok(identity) => println!(
-            "identity: ok (fingerprint {}, {})",
-            identity.fingerprint(),
-            identity.cert_path().display()
+    // Identity: read only. A pair is generated on first boot, so its absence
+    // is normal and never a failure; a partial or inconsistent pair is.
+    match Identity::load_existing(&config.cert_path()) {
+        Ok(Some(identity)) => add(
+            String::from("identity"),
+            "ok",
+            format!(
+                "ok (fingerprint {}, {})",
+                identity.fingerprint(),
+                identity.cert_path().display()
+            ),
         ),
-        Err(err) => {
-            failures += 1;
-            println!("identity: FAILED: {err}");
-        }
+        Ok(None) => add(
+            String::from("identity"),
+            "info",
+            format!(
+                "not generated yet (created on first boot) ({})",
+                config.cert_path().display()
+            ),
+        ),
+        Err(err) => add(String::from("identity"), "fail", format!("FAILED: {err}")),
     }
 
     // Seed reachability (only meaningful in cluster mode).
     if config.cluster.enabled {
         if config.cluster.seeds.is_empty() {
-            println!("seeds: none configured");
+            add(
+                String::from("seeds"),
+                "info",
+                String::from("none configured"),
+            );
         }
         for seed in &config.cluster.seeds {
-            if !seed_reachable(seed).await {
-                failures += 1;
-                println!("seed {seed}: unreachable");
+            let status = if seed_reachable(seed).await {
+                "ok"
             } else {
-                println!("seed {seed}: reachable");
-            }
+                "fail"
+            };
+            let detail = if status == "ok" {
+                "reachable"
+            } else {
+                "unreachable"
+            };
+            add(format!("seed {seed}"), status, String::from(detail));
         }
     } else {
-        println!("seeds: skipped (cluster disabled)");
+        add(
+            String::from("seeds"),
+            "info",
+            String::from("skipped (cluster disabled)"),
+        );
     }
 
     // Disk free vs the configured floor. Sitting below `min_free` is a normal
@@ -522,39 +776,53 @@ async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
         Ok(capacity) => {
             let avail = fs2::available_space(path).unwrap_or(0);
             if avail < CRITICAL_FREE {
-                failures += 1;
-                println!(
-                    "disk: CRITICALLY LOW ({avail} free, floor {}, < 64MiB headroom)",
-                    capacity.min_free
+                add(
+                    String::from("disk"),
+                    "fail",
+                    format!(
+                        "CRITICALLY LOW ({avail} free, floor {}, < 64MiB headroom)",
+                        capacity.min_free
+                    ),
                 );
             } else if avail < capacity.min_free {
-                println!(
-                    "disk: below eviction floor ({avail} free, floor {}) - eviction will run",
-                    capacity.min_free
+                add(
+                    String::from("disk"),
+                    "warn",
+                    format!(
+                        "below eviction floor ({avail} free, floor {}) - eviction will run",
+                        capacity.min_free
+                    ),
                 );
             } else {
-                println!(
-                    "disk: ok ({avail} free, floor {}, quota {})",
-                    capacity.min_free,
-                    if config.cache.max_size == 0 {
-                        String::from("unlimited")
-                    } else {
-                        config.cache.max_size.to_string()
-                    }
+                add(
+                    String::from("disk"),
+                    "ok",
+                    format!(
+                        "ok ({avail} free, floor {}, quota {})",
+                        capacity.min_free,
+                        if config.cache.max_size == 0 {
+                            String::from("unlimited")
+                        } else {
+                            config.cache.max_size.to_string()
+                        }
+                    ),
                 );
             }
         }
-        Err(err) => {
-            failures += 1;
-            println!("disk: cannot stat {}: {err}", path.display());
-        }
+        Err(err) => add(
+            String::from("disk"),
+            "fail",
+            format!("cannot stat {}: {err}", path.display()),
+        ),
     }
 
     for instance in &config.storage.instances {
+        let name = format!("instance {}", instance.name);
         if !config.data_path.exists() {
-            println!(
-                "instance {}: not initialized (created on first boot)",
-                instance.name
+            add(
+                name,
+                "info",
+                String::from("not initialized (created on first boot)"),
             );
             continue;
         }
@@ -562,40 +830,78 @@ async fn doctor(config: &Config) -> Result<i32, Box<dyn Error>> {
             Ok(storage) => {
                 let used = storage.instance_used_bytes().await.unwrap_or(0);
                 let (logical, unique, saved) = storage.dedup_stats();
-                println!(
-                    "instance {}: {} used, CDC {} logical / {} unique / {} saved",
-                    instance.name,
-                    human_bytes(used),
-                    human_bytes(logical),
-                    human_bytes(unique),
-                    human_bytes(saved)
+                add(
+                    name,
+                    "ok",
+                    format!(
+                        "{} used, CDC {} logical / {} unique / {} saved",
+                        human_bytes(used),
+                        human_bytes(logical),
+                        human_bytes(unique),
+                        human_bytes(saved)
+                    ),
                 );
             }
-            Err(err) => {
-                failures += 1;
-                println!("instance {}: cannot open index: {err}", instance.name);
-            }
+            Err(err) => add(name, "fail", format!("cannot open index: {err}")),
         }
     }
 
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&DoctorJson {
+                ok: failures == 0,
+                checks,
+            })?
+        );
+    } else {
+        for check in checks {
+            println!("{}: {}", check.name, check.detail);
+        }
+    }
     Ok(if failures == 0 { 0 } else { FAILED })
 }
 
-/// Write and remove a probe file to prove `dir` is writable.
-fn probe_writable(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let probe = dir.join(format!(".cachette-doctor-{}", std::process::id()));
-    std::fs::write(&probe, b"cachette-doctor")?;
-    std::fs::remove_file(&probe)
+/// One row of `doctor --json`; `status` is `ok`, `info`, `warn` or `fail`.
+#[derive(serde::Serialize)]
+struct DoctorCheck {
+    name: String,
+    status: &'static str,
+    detail: String,
+}
+
+#[derive(serde::Serialize)]
+struct DoctorJson {
+    ok: bool,
+    checks: Vec<DoctorCheck>,
+}
+
+/// Read-only stand-in for the old write-a-probe check: confirm `dir` exists,
+/// is a directory, and is not marked read-only. Never creates or writes a file
+/// (the test used to leave a `.cachette-doctor-*` probe behind).
+fn probe_path(dir: &Path) -> io::Result<()> {
+    let metadata = std::fs::metadata(dir)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::other("not a directory"));
+    }
+    if metadata.permissions().readonly() {
+        return Err(io::Error::other("read-only"));
+    }
+    Ok(())
 }
 
 /// `(integrity_ok, accounted_bytes, db_exists)` for the SQLite index at `db`.
+/// Opens read-only so a doctor run cannot create a DB, journal, or WAL file.
 fn sqlite_report(db: &Path) -> io::Result<(bool, u64, bool)> {
-    if !db.is_file() {
-        return Ok((true, 0, false));
-    }
-    let conn = rusqlite::Connection::open(db)
-        .map_err(|err| io::Error::other(format!("open {}: {err}", db.display())))?;
+    let conn =
+        match rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        {
+            Ok(conn) => conn,
+            Err(_) if !db.is_file() => return Ok((true, 0, false)),
+            Err(err) => {
+                return Err(io::Error::other(format!("open {}: {err}", db.display())));
+            }
+        };
     let integrity: String = conn
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(|err| io::Error::other(format!("integrity_check: {err}")))?;
@@ -630,36 +936,57 @@ async fn seed_reachable(seed: &str) -> bool {
 /// `cachette token <kind>` — mint tokens for the configured secret (plan
 /// task 46); kind `buildx-jwt` mints the buildx `type=gha` bearer JWT.
 fn token(action: &TokenCommand, config: &Config) -> Result<i32, Box<dyn Error>> {
-    let TokenCommand::Mint {
-        scope,
-        repo,
-        run,
-        kind,
-    } = action;
-    let secret = config
-        .auth
-        .secret
-        .as_deref()
-        .ok_or("auth.secret is not set; nothing to mint with")?;
-    match kind.as_ref() {
-        Some(MintKind::BuildxJwt { exp }) => {
-            let ttl = parse_duration(exp).map_err(invalid_input)?;
-            let now = crate::auth::now_secs();
-            let jwt = mint_buildx_jwt(secret, ttl, now)?;
-            println!("{jwt}");
-            eprintln!(
-                "# HS256 bearer for buildx type=gha / @actions/cache: ac=\"[]\", exp=now+{ttl}s, nbf=now-5s"
-            );
-            eprintln!(
-                "# export it as the forge secret / ACTIONS_RUNTIME_TOKEN; the server verifies"
-            );
-            eprintln!("# its signature against [auth].secret, so no [auth] tokens entry is needed");
-            eprintln!(
-                "# (auth.mode = \"bearer\" or \"merge\"; hmac mode never looks at bearer tokens)"
-            );
+    match action {
+        TokenCommand::List => {
+            let body = block_on(admin_request(config, "GET", "/_internal/tokens", None))?;
+            println!("{body}");
+            return Ok(0);
         }
-        Some(MintKind::Hmac { scope, repo, run }) => print_hmac(secret, scope, repo, *run),
-        None => print_hmac(secret, scope, repo, *run),
+        TokenCommand::Revoke { token, all } => {
+            let payload = serde_json::json!({ "token": token, "all": all }).to_string();
+            let body = block_on(admin_request(
+                config,
+                "POST",
+                "/_internal/revoke",
+                Some(payload),
+            ))?;
+            println!("{body}");
+            return Ok(0);
+        }
+        TokenCommand::Mint {
+            scope,
+            repo,
+            run,
+            kind,
+        } => {
+            let secret = config
+                .auth
+                .secret
+                .as_deref()
+                .ok_or("auth.secret is not set; nothing to mint with")?;
+            match kind.as_ref() {
+                Some(MintKind::BuildxJwt { exp }) => {
+                    let ttl = parse_duration(exp).map_err(invalid_input)?;
+                    let now = crate::auth::now_secs();
+                    let jwt = mint_buildx_jwt(secret, ttl, now)?;
+                    println!("{jwt}");
+                    eprintln!(
+                        "# HS256 bearer for buildx type=gha / @actions/cache: ac=\"[]\", exp=now+{ttl}s, nbf=now-5s"
+                    );
+                    eprintln!(
+                        "# export it as the forge secret / ACTIONS_RUNTIME_TOKEN; the server verifies"
+                    );
+                    eprintln!(
+                        "# its signature against [auth].secret, so no [auth] tokens entry is needed"
+                    );
+                    eprintln!(
+                        "# (auth.mode = \"bearer\" or \"merge\"; hmac mode never looks at bearer tokens)"
+                    );
+                }
+                Some(MintKind::Hmac { scope, repo, run }) => print_hmac(secret, scope, repo, *run),
+                None => print_hmac(secret, scope, repo, *run),
+            }
+        }
     }
     Ok(0)
 }

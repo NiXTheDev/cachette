@@ -24,7 +24,9 @@
 //! maps to HTTP 403 `{"error":"invalid or expired url"}` through
 //! [`From<UrlError> for ApiError`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::RwLock;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -106,6 +108,8 @@ pub enum UrlError {
     MacMismatch,
     #[error("expired")]
     Expired,
+    #[error("revoked")]
+    Revoked,
 }
 
 impl From<UrlError> for ApiError {
@@ -168,6 +172,75 @@ pub fn validate(
     Ok(Namespace(ns.to_owned()))
 }
 
+/// Bounded set of revoked capability URLs, identified by the exact
+/// `(path, id, exp)` triple the MAC was minted over. Process-local by design:
+/// like the HMAC replay guard, a restart clears it, and each URL's own expiry
+/// is the eventual backstop. This gives operators surgical revocation without
+/// rotating the secret and invalidating every outstanding URL.
+const MAX_REVOKED: usize = 4096;
+
+#[derive(Debug, Default)]
+pub struct UrlRevocations {
+    keys: RwLock<HashSet<String>>,
+}
+
+impl UrlRevocations {
+    fn key(path: &str, id: &str, exp: i64, namespace: &str) -> String {
+        format!("{path}|{id}|{exp}|{namespace}")
+    }
+
+    /// Revoke one capability URL. A full store drops expired entries but
+    /// never resurrects live revocations: it refuses instead of clearing.
+    pub fn revoke(&self, path: &str, id: &str, exp: i64, namespace: &str) -> io::Result<bool> {
+        let mut keys = self
+            .keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = super::now_secs();
+        keys.retain(|key| {
+            key.split('|')
+                .nth(2)
+                .and_then(|raw| raw.parse::<i64>().ok())
+                .is_some_and(|entry_exp| entry_exp > now)
+        });
+        let key = Self::key(path, id, exp, namespace);
+        if keys.len() >= MAX_REVOKED && !keys.contains(&key) {
+            return Err(io::Error::other("capability revocation store is full"));
+        }
+        Ok(keys.insert(key))
+    }
+
+    #[must_use]
+    pub fn is_revoked(&self, path: &str, id: &str, exp: i64, namespace: &str) -> bool {
+        self.keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&Self::key(path, id, exp, namespace))
+    }
+}
+
+/// `validate` plus a revocation check. The MAC is verified first, so an
+/// attacker cannot probe the revocation set with an unsigned triple.
+pub fn validate_with(
+    query: &HashMap<String, String>,
+    path: &str,
+    secret: &str,
+    now_unix: i64,
+    revoked: &UrlRevocations,
+) -> Result<Namespace, UrlError> {
+    let namespace = validate(query, path, secret, now_unix)?;
+    let id = query.get("id").expect("validate checked id");
+    let exp: i64 = query
+        .get("exp")
+        .expect("validate checked exp")
+        .parse()
+        .expect("validate parsed exp");
+    if revoked.is_revoked(path, id, exp, &namespace.0) {
+        return Err(UrlError::Revoked);
+    }
+    Ok(namespace)
+}
+
 /// Lowercase-hex HMAC-SHA256 over the canonical payload: `"{path}|{id}|{exp}"`
 /// when `namespace` is empty (the legacy shape), with `|{namespace}` appended
 /// otherwise — so a minted namespace cannot be stripped or swapped without a
@@ -215,6 +288,31 @@ mod tests {
         let mut bytes = mac.as_bytes().to_vec();
         bytes[index] = if bytes[index] == b'0' { b'1' } else { b'0' };
         String::from_utf8(bytes).expect("hex is utf-8")
+    }
+
+    #[test]
+    fn revocations_are_namespace_scoped_and_never_resurrect_on_a_full_store() {
+        let store = UrlRevocations::default();
+        let exp = super::super::now_secs() + 900;
+        assert!(store.revoke(PATH, ID, exp, "ci|repo").expect("revoke"));
+        assert!(store.is_revoked(PATH, ID, exp, "ci|repo"));
+        assert!(
+            !store.is_revoked(PATH, ID, exp, "dev|repo"),
+            "another tenant's identical triple is untouched"
+        );
+        for i in 0..(MAX_REVOKED - 1) {
+            store
+                .revoke(PATH, &format!("id-{i}"), exp, "ci|repo")
+                .expect("fill");
+        }
+        assert!(
+            store.revoke(PATH, "overflow", exp, "ci|repo").is_err(),
+            "full store refuses new revocations"
+        );
+        assert!(
+            store.is_revoked(PATH, ID, exp, "ci|repo"),
+            "original revocation survived the full-store path"
+        );
     }
 
     #[test]

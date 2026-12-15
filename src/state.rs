@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use crate::auth::oidc::OidcVerifier;
 use crate::auth::runtime::{RuntimeVerifier, SharedRuntimeVerifier};
@@ -11,10 +12,13 @@ use crate::auth::{AuthPolicy, Namespace, TokenStore};
 use crate::cluster::PeerTable;
 use crate::cluster::quota::ClusterQuota;
 use crate::cluster::relay::ClusterRelay;
-use crate::config::{Config, KeyCase, MinFree, OidcConfig, Quotas, glob_matches};
+use crate::config::{Config, KeyCase, MinFree, OidcConfig, Quotas, Retention, glob_matches};
 use crate::metrics::Metrics;
 use crate::storage::StorageBackend;
 use crate::tls::PeerPins;
+
+/// Default global relayed-upload buffer budget (256 MiB, four 64 MiB chunks).
+const DEFAULT_UPLOAD_BUDGET: usize = 256 * 1024 * 1024;
 
 /// Cache capacity + reservation knobs threaded onto the request path (plan
 /// task 19). `AppState` carries no full [`crate::config::Config`] (the v1
@@ -27,8 +31,12 @@ pub struct CacheLimits {
     pub max_size: u64,
     /// `[storage.fs] min_free` floor (B3 reserve-time admission estimate).
     pub min_free: MinFree,
-    /// `[cache] reservation_ttl_seconds`: reservation expiry = now + this.
+    /// `[cache] reservation_ttl_seconds`: initial expiry and each slide.
     pub reservation_ttl_seconds: u64,
+    /// `[cache] reservation_max_lifetime_seconds`: absolute cap from reserve.
+    pub reservation_max_lifetime_seconds: u64,
+    /// `[cache] verify_digest_on_read`: hash full downloads before serving.
+    pub verify_digest_on_read: bool,
     /// `[cache] key_case`: fold applied before reserve/find matching (M11).
     pub key_case: KeyCase,
     /// `[v1] signed_url_ttl_seconds` for capability/signed URLs.
@@ -49,6 +57,8 @@ impl CacheLimits {
             max_size: config.cache.max_size,
             min_free: config.storage.fs.min_free,
             reservation_ttl_seconds: config.cache.reservation_ttl_seconds,
+            reservation_max_lifetime_seconds: config.cache.reservation_max_lifetime_seconds,
+            verify_digest_on_read: config.cache.verify_digest_on_read,
             key_case: config.cache.key_case,
             signed_url_ttl_seconds: config.v1.signed_url_ttl_seconds,
             max_chunk_bytes: config.server.max_chunk_bytes,
@@ -62,6 +72,8 @@ impl Default for CacheLimits {
             max_size: 0,
             min_free: MinFree::Fraction(0.2),
             reservation_ttl_seconds: 3600,
+            reservation_max_lifetime_seconds: 24 * 3600,
+            verify_digest_on_read: false,
             key_case: KeyCase::Preserve,
             signed_url_ttl_seconds: crate::config::V1Config::default().signed_url_ttl_seconds,
             max_chunk_bytes: crate::config::ServerConfig::default().max_chunk_bytes,
@@ -182,6 +194,8 @@ pub struct AppState {
     /// Dynamic bearer-token store (plan task 15): sqlite-backed register/
     /// revoke, shared with the storage backend's database file.
     pub tokens: Arc<TokenStore>,
+    /// HMAC replay guard, process-local and reload-independent.
+    pub replay: Arc<crate::auth::replay::ReplayGuard>,
     /// Auth policy snapshot (plan task 15): per-request mode resolution for
     /// the v1 artifactcache routes plus the admin register/revoke gate.
     ///
@@ -212,6 +226,8 @@ pub struct AppState {
     /// §5). Swapped wholesale by a SIGHUP reload; the default has no quotas,
     /// so every namespace is unlimited.
     pub quotas: Arc<RwLock<Arc<Quotas>>>,
+    /// Per-namespace retention rules (v1.4), swapped on SIGHUP reload.
+    pub retention: Arc<RwLock<Arc<Retention>>>,
     /// Cluster gossip: peer quota votes and per-(instance, namespace) usage.
     pub cluster_quota: Arc<RwLock<ClusterQuota>>,
     /// Runner-visible base URL (`[server] external_url`, resolved from `listen`
@@ -229,6 +245,17 @@ pub struct AppState {
     pub capacity_total: u64,
     /// Hand-counted request-path counters exposed by `GET /metrics` (task 35).
     pub metrics: Arc<Metrics>,
+    /// Per-client-IP request budget; only active in `rate_limit_mode = cachette`.
+    pub rate_limit: Arc<RwLock<Arc<crate::ratelimit::RateLimiter>>>,
+    /// Global cap on bytes buffered across relayed chunk uploads.
+    pub upload_budget: Arc<RwLock<Arc<tokio::sync::Semaphore>>>,
+    /// Reverse-proxies whose forwarded headers are trusted for cachette-side
+    /// rate limiting (boot-only; only consulted in `rate_limit_mode = cachette`).
+    pub trusted_proxies: Arc<crate::proxy::ProxyAllowlist>,
+    /// Process-local set of surgically revoked capability URLs.
+    pub url_revocations: Arc<crate::auth::urls::UrlRevocations>,
+    /// Boot-only strict Twirp mode: v1/plain routes are refused.
+    pub strict_twirp: bool,
     /// Graceful-drain flag (plan task 47): set on SIGTERM/SIGINT. While true the
     /// node advertises `draining` via heartbeat, reports not-ready on `/readyz`,
     /// and refuses NEW uploads with `503` while still serving in-flight
@@ -260,17 +287,28 @@ impl AppState {
             peers: Arc::new(PeerPins::default()),
             peer_table: Arc::new(PeerTable::new()),
             tokens: Arc::new(TokenStore::open_memory().expect("in-memory token store")),
+            replay: Arc::new(crate::auth::replay::ReplayGuard::default()),
             auth: Arc::new(RwLock::new(Arc::new(AuthPolicy::default()))),
             oidc: Arc::new(RwLock::new(OidcRuntime::default())),
             runtime: Arc::new(RwLock::new(None)),
             cache: Arc::new(RwLock::new(CacheLimits::default())),
             namespaces: Arc::new(std::collections::BTreeMap::new()),
             quotas: Arc::new(RwLock::new(Arc::new(Quotas::default()))),
+            retention: Arc::new(RwLock::new(Arc::new(Retention::default()))),
             cluster_quota: Arc::new(RwLock::new(ClusterQuota::default())),
             external_url: None,
             relay: None,
             capacity_total: 0,
             metrics: Arc::new(Metrics::default()),
+            rate_limit: Arc::new(RwLock::new(Arc::new(
+                crate::ratelimit::RateLimiter::default(),
+            ))),
+            upload_budget: Arc::new(RwLock::new(Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_UPLOAD_BUDGET,
+            )))),
+            trusted_proxies: Arc::new(crate::proxy::ProxyAllowlist::default()),
+            url_revocations: Arc::new(crate::auth::urls::UrlRevocations::default()),
+            strict_twirp: false,
             draining: Arc::new(AtomicBool::new(false)),
             storage_ok: Arc::new(AtomicBool::new(true)),
             sweep_ok: Arc::new(AtomicBool::new(true)),
@@ -510,6 +548,69 @@ impl AppState {
     }
 
     /// Replace the live quota rules (boot + SIGHUP reload).
+    /// Re-read the proxy/rate-limit settings on SIGHUP. The limiter is
+    /// replaced wholesale, so a mode change takes effect on the next request.
+    pub fn set_rate_limit(&self, config: &Config) {
+        if let Ok(mut slot) = self.rate_limit.write() {
+            *slot = Arc::new(crate::ratelimit::RateLimiter::from_config(config));
+        }
+    }
+
+    /// Swap the relayed-upload byte budget. `0` means unlimited, represented
+    /// by the semaphore's maximum permit count.
+    pub fn set_upload_budget(&self, config: &Config) {
+        let configured =
+            usize::try_from(config.server.max_concurrent_upload_bytes).unwrap_or(usize::MAX);
+        let permits = if configured == 0 {
+            tokio::sync::Semaphore::MAX_PERMITS
+        } else {
+            configured.min(tokio::sync::Semaphore::MAX_PERMITS)
+        };
+        if let Ok(mut slot) = self.upload_budget.write() {
+            *slot = Arc::new(tokio::sync::Semaphore::new(permits));
+        }
+    }
+
+    /// Reserve `bytes` of the global upload buffer for a relayed chunk. The
+    /// permit is held until the caller finishes staging the chunk. Waits at
+    /// most five seconds; `None` means the budget stayed exhausted (or the
+    /// semaphore was closed on shutdown), so the caller should shed load.
+    pub async fn acquire_upload_bytes(
+        &self,
+        bytes: usize,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.acquire_upload_bytes_with_timeout(bytes, Duration::from_secs(5))
+            .await
+    }
+
+    /// As [`Self::acquire_upload_bytes`], but with an explicit wait bound so
+    /// tests can exercise the shed-load path without sleeping for seconds.
+    async fn acquire_upload_bytes_with_timeout(
+        &self,
+        bytes: usize,
+        wait: Duration,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let budget = self
+            .upload_budget
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let wanted = u32::try_from(bytes)
+            .unwrap_or(u32::MAX)
+            .max(1)
+            .min(tokio::sync::Semaphore::MAX_PERMITS as u32);
+        tokio::time::timeout(wait, budget.acquire_many_owned(wanted))
+            .await
+            .ok()?
+            .ok()
+    }
+
+    pub fn set_retention(&self, retention: Retention) {
+        if let Ok(mut slot) = self.retention.write() {
+            *slot = Arc::new(retention);
+        }
+    }
+
     pub fn set_quotas(&self, quotas: Quotas) {
         *self
             .quotas
@@ -567,6 +668,15 @@ impl AppState {
         if let Ok(quotas) = crate::config::runtime_quotas(config) {
             self.set_quotas(quotas);
         }
+        // Retention is shared with the eviction service, so a SIGHUP edit to
+        // [storage.retention] reaches the next periodic sweep.
+        if let Ok(retention) = crate::config::runtime_retention(config) {
+            self.set_retention(retention);
+        }
+        self.set_rate_limit(config);
+        self.set_upload_budget(config);
+        // `trusted_proxy` is boot-only: flipping header trust on a live
+        // listener would reinterpret in-flight addresses mid-request.
         let reloaded_signature = config
             .auth
             .oidc
@@ -696,5 +806,59 @@ mod tests {
         assert_eq!(registry.resolve("acme|ops"), "east");
         assert_eq!(registry.resolve("other|ns"), "default");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn upload_budget_caps_concurrent_bytes_and_sheds_excess() {
+        let state = AppState::new();
+        let mut config = Config::default();
+        config.server.max_concurrent_upload_bytes = 10;
+        state.set_upload_budget(&config);
+
+        let permit_a = state
+            .acquire_upload_bytes_with_timeout(6, Duration::from_millis(50))
+            .await
+            .expect("first reservation fits");
+        let permit_b = state
+            .acquire_upload_bytes_with_timeout(4, Duration::from_millis(50))
+            .await
+            .expect("second reservation fits exactly");
+        assert!(
+            state
+                .acquire_upload_bytes_with_timeout(1, Duration::from_millis(50))
+                .await
+                .is_none(),
+            "a full budget must shed new uploads instead of buffering them"
+        );
+
+        drop(permit_b);
+        let permit_c = state
+            .acquire_upload_bytes_with_timeout(1, Duration::from_millis(50))
+            .await
+            .expect("freed permits become available again");
+        drop(permit_a);
+        drop(permit_c);
+    }
+
+    #[test]
+    fn upload_budget_is_sized_from_config_and_zero_means_unlimited() {
+        let state = AppState::new();
+
+        let mut config = Config::default();
+        config.server.max_concurrent_upload_bytes = 42;
+        state.set_upload_budget(&config);
+        assert_eq!(
+            state.upload_budget.read().unwrap().available_permits(),
+            42,
+            "budget tracks the configured byte count"
+        );
+
+        config.server.max_concurrent_upload_bytes = 0;
+        state.set_upload_budget(&config);
+        assert_eq!(
+            state.upload_budget.read().unwrap().available_permits(),
+            tokio::sync::Semaphore::MAX_PERMITS,
+            "zero means unlimited"
+        );
     }
 }

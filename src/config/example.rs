@@ -52,6 +52,36 @@ pub static SECTIONS: &[Section] = &[
                 comment: "runner-visible base URL",
             },
             Field {
+                key: "trusted_proxies",
+                default: "[]",
+                form: Form::Required,
+                comment: "proxy IPs / CIDRs whose forwarded headers are trusted",
+            },
+            Field {
+                key: "strict_twirp",
+                default: "false",
+                form: Form::Required,
+                comment: "serve only Twirp routes; require exact JSON content type",
+            },
+            Field {
+                key: "rate_limit_mode",
+                default: "\"proxy\"",
+                form: Form::Required,
+                comment: "off | proxy | cachette",
+            },
+            Field {
+                key: "rate_limit_per_minute",
+                default: "300",
+                form: Form::Required,
+                comment: "per-IP budget when mode = cachette",
+            },
+            Field {
+                key: "max_concurrent_upload_bytes",
+                default: "268435456",
+                form: Form::Required,
+                comment: "whole chunks buffered at once across relay uploads; 0 = unlimited",
+            },
+            Field {
                 key: "max_size",
                 default: "0",
                 form: Form::Required,
@@ -70,10 +100,22 @@ pub static SECTIONS: &[Section] = &[
                 comment: "preserve | lower",
             },
             Field {
-                key: "reservation_ttl_seconds",
+                key: "reservation_ttl",
                 default: "3600",
                 form: Form::Required,
-                comment: "reservation lifetime",
+                comment: "reservation lease (slides on each chunk)",
+            },
+            Field {
+                key: "reservation_max_lifetime",
+                default: "86400",
+                form: Form::Required,
+                comment: "absolute reservation lease cap",
+            },
+            Field {
+                key: "verify_digest_on_read",
+                default: "false",
+                form: Form::Required,
+                comment: "verify full downloads against the stored digest",
             },
             Field {
                 key: "max_chunk_bytes",
@@ -82,7 +124,7 @@ pub static SECTIONS: &[Section] = &[
                 comment: "largest single upload chunk",
             },
             Field {
-                key: "drain_grace_seconds",
+                key: "drain_grace",
                 default: "30",
                 form: Form::Required,
                 comment: "graceful-shutdown window",
@@ -141,13 +183,19 @@ pub static SECTIONS: &[Section] = &[
                 comment: "static bearer tokens",
             },
             Field {
-                key: "hmac_max_age_seconds",
+                key: "hmac_max_age",
                 default: "600",
                 form: Form::Required,
                 comment: "0 disables the staleness check",
             },
             Field {
-                key: "signed_url_ttl_seconds",
+                key: "hmac_leeway",
+                default: "5",
+                form: Form::Required,
+                comment: "future clock-skew tolerance for HMAC timestamps",
+            },
+            Field {
+                key: "signed_url_ttl",
                 default: "900",
                 form: Form::Required,
                 comment: "v1/v2 capability URL lifetime",
@@ -165,13 +213,13 @@ pub static SECTIONS: &[Section] = &[
                 comment: "read Twirp JWT key from a file instead of jwt_secret (xor)",
             },
             Field {
-                key: "jwt_ttl_seconds",
+                key: "jwt_ttl",
                 default: "300",
                 form: Form::Required,
                 comment: "Twirp v2 JWT lifetime",
             },
             Field {
-                key: "oidc_jwks_refresh_seconds",
+                key: "oidc_jwks_refresh",
                 default: "1800",
                 form: Form::Optional,
                 comment: "JWKS prefetch interval",
@@ -248,7 +296,7 @@ pub static SECTIONS: &[Section] = &[
                 comment: "claim pins",
             },
             Field {
-                key: "oidc_leeway_seconds",
+                key: "oidc_leeway",
                 default: "30",
                 form: Form::Optional,
                 comment: "clock skew",
@@ -311,6 +359,29 @@ pub static SECTIONS: &[Section] = &[
         ],
     },
     Section {
+        header: "storage.retention.default",
+        fields: &[
+            Field {
+                key: "max_age",
+                default: "\"7d\"",
+                form: Form::Optional,
+                comment: "evict when last read is older than this",
+            },
+            Field {
+                key: "max_entries",
+                default: "1000",
+                form: Form::Optional,
+                comment: "keep only the newest N entries per namespace",
+            },
+            Field {
+                key: "min_hits",
+                default: "1",
+                form: Form::Optional,
+                comment: "evict entries with fewer reads",
+            },
+        ],
+    },
+    Section {
         header: "[[storage.instances]]",
         fields: &[
             Field {
@@ -336,6 +407,12 @@ pub static SECTIONS: &[Section] = &[
                 default: "\"//nas.example.org/cache\"",
                 form: Form::Optional,
                 comment: "documentation only: what is mounted at path",
+            },
+            Field {
+                key: "compression",
+                default: "\"none\"",
+                form: Form::Optional,
+                comment: "none | zstd | gzip for local fs whole blobs",
             },
             Field {
                 key: "bucket",
@@ -516,13 +593,13 @@ pub static SECTIONS: &[Section] = &[
                 comment: "placement tie-break",
             },
             Field {
-                key: "heartbeat_interval_seconds",
+                key: "heartbeat_interval",
                 default: "5",
                 form: Form::Optional,
                 comment: "heartbeat cadence",
             },
             Field {
-                key: "peer_timeout_seconds",
+                key: "peer_timeout",
                 default: "15",
                 form: Form::Optional,
                 comment: "peer staleness window",
@@ -576,12 +653,77 @@ pub fn render_example() -> String {
         }
         out.push('\n');
     }
+    // One final newline, never a trailing blank line: the committed example
+    // must pass the pre-commit whitespace check.
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out.push('\n');
+    out
+}
+
+/// Markdown config table generated from the same schema as the example TOML.
+/// README includes the output between two HTML markers; the drift test below
+/// keeps them in sync so a new key cannot be documented in one place only.
+#[must_use]
+pub fn render_config_table() -> String {
+    let mut out = String::from("| Section | Key | Notes | Default |\n|---|---|---|---|\n");
+    for section in SECTIONS {
+        let name = section
+            .header
+            .trim_start_matches("[[")
+            .trim_end_matches("]]");
+        for field in section.fields {
+            let escape = |text: &str| text.replace('|', "\\|");
+            out.push_str(&format!(
+                "| `{name}` | `{}` | {} | `{}` |\n",
+                field.key,
+                escape(field.comment),
+                escape(field.default)
+            ));
+        }
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CI gate: the committed example is the generated schema output. Any new
+    /// or renamed knob must be reflected in `cachette.example.toml`, not just
+    /// in the renderer. `cargo test` therefore catches doc drift on every PR.
+    #[test]
+    fn generated_example_matches_committed_file() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cachette.example.toml");
+        let committed = std::fs::read_to_string(&path).expect("cachette.example.toml exists");
+        assert_eq!(
+            render_example(),
+            committed.replace("\r\n", "\n"),
+            "regenerate cachette.example.toml with `cachette config example`"
+        );
+    }
+
+    /// CI gate for the README config reference.
+    #[test]
+    fn readme_config_table_matches_the_schema() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
+        let readme = std::fs::read_to_string(&path).expect("README.md exists");
+        let start = readme
+            .find("<!-- config-table:start -->")
+            .expect("README table start marker");
+        let end = readme
+            .find("<!-- config-table:end -->")
+            .expect("README table end marker");
+        let body = &readme[start + "<!-- config-table:start -->".len()..end];
+        let body = body.replace("\r\n", "\n");
+        let body = body.trim_matches('\n').trim_end();
+        assert_eq!(
+            render_config_table().trim_end(),
+            body,
+            "regenerate the README config table from `config example` schema"
+        );
+    }
 
     #[test]
     fn example_covers_every_section_and_parses() {

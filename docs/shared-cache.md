@@ -73,7 +73,7 @@ tenant_claim = "oidc_extra.repository"
 scopes = ["repo:NiXTheDev/*"]
 # optional per-tenant claim pins (same semantics as [auth.oidc."<issuer>"].require)
 require = { "event_name" = "push" }
-leeway_seconds = 30
+leeway = 30
 ```
 
 A block is inert unless `enabled`. An enabled block is read at boot: the secret is a **file path**, trimmed, and an unreadable or empty file is boot-fatal (a misconfigured trust root must never serve). Runtime tokens are tried before Plane A, so an HS256 token never reaches the RS256 verifier and never logs an algorithm rejection. Like Plane A, an enabled runtime block is tenant-yielding, so the multi-tenant boot guard applies (§9): `auth.mode` must be `bearer`. Cluster mode is allowed: the peer wire carries the namespace (§8).
@@ -128,6 +128,8 @@ Eviction order, when the global floor (`min_free`) or a namespace quota is press
 2. then the global LRU across namespaces, as today.
 
 The admin's `max_size` / `min_free` floor is absolute: no namespace, however greedy, can push the disk below it, and the reservation TTL reaper and the CDC sweeper only ever touch their own namespace's rows.
+
+**Retention (v1.4).** `[storage.retention]` takes a required `default` rule plus exact/pattern overrides, each with optional `max_age`, `max_entries` and `min_hits` triggers. `max_age` measures time since the last read, `min_hits` counts reads since publish, and `max_entries` keeps the newest N by last-read time. Any trigger fires; leased rows are skipped; retention runs before quotas and the global floor. `cachette cache retention` previews the same candidate list the sweep uses (add `--json` for rows).
 
 ### 6. Observability
 

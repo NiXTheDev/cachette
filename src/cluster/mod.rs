@@ -29,6 +29,8 @@ use std::sync::RwLock;
 use crate::config::ClusterConfig;
 use crate::identity::Identity;
 
+pub mod wire;
+
 pub use seeds::{Seed, parse_seeds};
 
 /// Peer wire protocol version (`docs/shared-cache.md` §8).

@@ -25,13 +25,13 @@ listen = "0.0.0.0:8080"
 max_size = "32GiB"                      # bytesize accepted (1024-based)
 eviction = "lru"
 key_case = "preserve"
-reservation_ttl_seconds = 3600
+reservation_ttl = 3600
 level = "info"
 format = "text"
 
 [auth]
 mode = "bearer"
-# signed_url_ttl_seconds, jwt_secret, jwt_ttl_seconds, and the per-forge
+# signed_url_ttl, jwt_secret, jwt_ttl, and the per-forge
 # [auth.forge.<label>] blocks live here too
 
 [storage.fs]
@@ -184,7 +184,16 @@ known_hosts. For high-traffic caches, mount the remote filesystem
 
 All remote stores require `ca_pem` for `https` endpoints (and Azure's default
 public endpoint is https): the same explicit-trust posture as OIDC's
-`jwks_ca_pem`. Config secrets are masked in `--print-config`.
+`jwks_ca_pem`. Config secrets are masked in `--print-config`. The shared HTTP
+client retries idempotent methods (GET/HEAD/PUT/DELETE) up to three times with
+exponential backoff on transport failures and 429/5xx replies; POST and
+streamed responses whose body has already started are never replayed. After
+five consecutive failed requests to one endpoint it opens a circuit for 30 s
+and answers immediately with an error instead of dialing; one successful probe
+after the cooldown closes it. The circuit is per client instance, in memory.
+Connections are kept alive and reused per endpoint (four idle per host, 60 s
+idle cap); only responses with a `Content-Length` or chunked framing go back
+into the pool, so a read-to-end response always closes its socket.
 
 ### Capabilities and the adapter seam
 
@@ -206,7 +215,7 @@ is absent, because the authoritative copy is remote.
 
 ## Payload layout
 
-Every instance's local root has the same layout:
+Every instance's local root starts with the hashed layout:
 
 ```text
 <root>/blobs/{id}.blob    finalized whole payload (or a remote read-through cache)
@@ -222,9 +231,24 @@ so quotas and eviction use the SQLite accounting rather than `du`, which only
 reports exclusive bytes for a directory. A remote instance has no meaningful
 `du` for its authoritative bytes.
 
-Nothing is rewritten on upgrade. The tenant-scoped directory layout and the
-`cachette state migrate --layout` conversion are planned as a follow-up; the
-hashed layout above is what v1.3 actually stores.
+`cachette state layout --confirm migrate-layout` converts to the tenant-scoped
+layout, which adds:
+
+```text
+<root>/tenants/<hash>-<label>/blobs/{id}.blob   finalized payload for one tenant
+<root>/tenants/<hash>-<label>/parts/{id}.part   staged payload for one tenant
+```
+
+The directory name is a short hash of the scoped namespace plus a readable
+label; both parts are needed when two labels sanitize to the same string.
+Chunks stay in the global `chunks/` directory so dedup across tenants is
+preserved. The command snapshots every old blob and part as gzip files with a
+BLAKE3 manifest, copies and verifies each payload, then flips the shared
+`meta.payload_layout` marker from `hashed` to `tenant`. The original tree stays
+in the compressed snapshot for rollback; the server must be restarted before it
+uses the new paths, and refuses to boot if the marker says `tenant` while the
+`tenants/` directory is missing. Conversion is idempotent in effect: a second
+run refuses with "already tenant-scoped".
 
 ## State directory
 
@@ -309,8 +333,29 @@ mixed cluster drains instead of risking cross-tenant writes.
 
 ## Operations and reload
 
-`cachette doctor` and `--print-config` list every instance, its floor and its
-route rules, with secrets masked. Offline commands (`gc`, `verify`, `cache`)
+`cachette doctor` is read-only and safe to run against a live server: it probes
+the control directory and each payload root, reports an identity that has not
+been generated yet without creating one, and opens the SQLite index read-only.
+`scripts/container-smoke.sh [image] [port]` boots a built image with a
+throwaway config and asserts `/health`, `/readyz` and `/metrics` (including a
+few metric names), then removes the container.
+
+`GET /metrics` exposes `cachette_request_duration_seconds` (buckets from 5ms
+to 30s), `cachette_auth_failures_total{reason}` for 401/403 responses,
+`cachette_backend_errors_total` for 5xx responses, `cachette_build_info`, and
+`cachette_instance_used_bytes{instance}` alongside the existing request, byte,
+eviction, reservation and cluster gauges.
+`--print-config` lists every instance, its floor and its route rules, with
+secrets masked. `doctor`, `verify` and `gc` accept `--json` and emit one JSON
+document (with named checks and `ok`/`info`/`warn`/`fail` statuses for doctor);
+exit codes are unchanged. `cache`, `verify` and `gc` accept `-n`/`--namespace`
+to restrict work to one resolved namespace; without it they operate on the
+legacy namespace, which appears as `null` in JSON output. `cache export <dir>`
+writes a `manifest.json` and one plaintext payload file per entry across every
+namespace; `cache import <dir>` verifies each payload's BLAKE3 before staging
+it, and `--warm-up` skips keys already present. Imports restore the archived
+timestamps and hit counts. Offline commands
+(`gc`, `verify`, `cache`)
 take `--storage <name>`, default to `default`, and acquire that instance's
 lock. SIGHUP reloads routes and quotas; instances and forge auth blocks need a
 restart.

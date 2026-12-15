@@ -58,8 +58,7 @@ use crate::metrics::RelayFailure;
 use crate::state::AppState;
 use crate::storage::eviction::Capacity;
 use crate::storage::{
-    ByteStream, Chunk, ChunkRange, Entry, LocalRelay, RelayTransport, StorageBackend, Version,
-    lookup, normalize_key,
+    ByteStream, Chunk, ChunkRange, Entry, LocalRelay, RelayTransport, StorageBackend, normalize_key,
 };
 
 /// Signed-URL TTL for `archiveLocation` (seconds). Mirrors
@@ -174,30 +173,18 @@ pub async fn find(
     }
 }
 
-/// Exact-then-prefix lookup over THIS node's finalized entries, stamping the
-/// requested version onto the version-less `EntryStat` candidates so
-/// [`crate::storage::lookup`] can run its version-filtered pass. Shared by the
-/// v1 find route and the pin-gated peer find endpoint (plan task 32).
+/// Exact-then-prefix lookup over THIS node's finalized entries, with the same
+/// ordering as [`crate::storage::lookup`]. Shared by the v1 find route and the
+/// pin-gated peer find endpoint (plan task 32).
 pub(crate) async fn lookup_local(
     storage: &dyn StorageBackend,
     keys: &[String],
     version: &str,
     key_case: KeyCase,
 ) -> io::Result<Option<Entry>> {
-    let finalized = storage.list().await?;
-    let candidates: Vec<Entry> = finalized
-        .into_iter()
-        .map(|stat| Entry {
-            key: stat.key,
-            version: version.to_owned(),
-            size: stat.size,
-            created_at: stat.created_at,
-            accessed_at: stat.accessed_at,
-            complete: true,
-        })
-        .collect();
-    let marker = Version::from(version);
-    Ok(lookup(&candidates, keys, &marker, key_case).cloned())
+    // FsStorage runs the exact/prefix phases in indexed SQL; other backends
+    // use the trait's in-memory default.
+    storage.lookup_entry(keys, version, key_case).await
 }
 
 /// Mint the signed `archiveLocation` hit body against `base` (the host that
@@ -339,11 +326,25 @@ pub async fn reserve(
             }
         }
     }
+    // A re-reserve after a transient client failure resumes the same upload:
+    // reuse the open reservation's cache id so its staged chunks survive.
+    let now_unix = u64::try_from(auth::now_secs()).unwrap_or(0);
+    let existing = match storage
+        .open_reservation(&key, &request.version, now_unix)
+        .await
+    {
+        Ok(existing) => existing,
+        Err(err) => {
+            tracing::warn!(error = %err, "v1 reserve: open-reservation lookup failed");
+            None
+        }
+    };
+    if let Some(existing) = existing.and_then(|id| id.parse::<u64>().ok()) {
+        return Json(json!({"cacheId": existing, "cacheSize": cache_size})).into_response();
+    }
     let cache_id = generate_cache_id(&key, &request.version);
     let cache_id_key = cache_id.to_string();
-    let expires_at = u64::try_from(auth::now_secs())
-        .unwrap_or(0)
-        .saturating_add(limits.reservation_ttl_seconds);
+    let expires_at = now_unix.saturating_add(limits.reservation_ttl_seconds);
     if let Err(err) = storage
         .reserve(&cache_id_key, &key, &request.version, expires_at)
         .await
@@ -353,6 +354,25 @@ pub async fn reserve(
     }
     state.metrics.add_reservations(1);
     Json(json!({"cacheId": cache_id, "cacheSize": cache_size})).into_response()
+}
+
+/// Slide an open reservation's lease after a chunk is accepted. The new
+/// expiry is `now + ttl`, capped at `reservation_max_lifetime_seconds` from
+/// the reservation's creation; a failed refresh never fails the upload.
+async fn slide_lease(state: &AppState, storage: &dyn StorageBackend, cache_id: &str) {
+    let limits = state.cache_limits();
+    let now = u64::try_from(auth::now_secs()).unwrap_or(0);
+    let expires_at = now.saturating_add(limits.reservation_ttl_seconds);
+    if let Err(err) = storage
+        .refresh_reservation(
+            cache_id,
+            expires_at,
+            limits.reservation_max_lifetime_seconds,
+        )
+        .await
+    {
+        tracing::debug!(error = %err, "v1 patch: lease refresh skipped");
+    }
 }
 
 /// `PATCH /_apis/artifactcache/caches/{cacheId}` — accept an upload chunk.
@@ -391,6 +411,12 @@ pub async fn patch_chunk(
     // chunk to the owner. The hand-rolled peer client needs the bytes, so this
     // is the one path that buffers a chunk — bounded by the cap just checked.
     if let Some(relay) = state.relay.as_deref() {
+        // Hold a share of the global buffer budget across the whole read +
+        // forward so concurrent relayed chunks cannot pin unbounded memory.
+        let _permit = match super::acquire_upload_budget(&state, expected).await {
+            Ok(permit) => permit,
+            Err(response) => return *response,
+        };
         let limit = usize::try_from(expected).unwrap_or(usize::MAX);
         let bytes = match to_bytes(body, limit).await {
             Ok(bytes) => bytes,
@@ -415,7 +441,10 @@ pub async fn patch_chunk(
                     .stream_to_owner(storage.as_ref(), &cache_id, chunk)
                     .await
                 {
-                    Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                    Ok(()) => {
+                        slide_lease(&state, storage.as_ref(), &cache_id).await;
+                        StatusCode::NO_CONTENT.into_response()
+                    }
                     Err(err) => chunk_error(err),
                 };
             }
@@ -443,7 +472,10 @@ pub async fn patch_chunk(
         .stream_to_owner(storage.as_ref(), &cache_id, chunk)
         .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            slide_lease(&state, storage.as_ref(), &cache_id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(err) => chunk_error(err),
     }
 }
@@ -527,7 +559,13 @@ pub async fn download(
     if requires_signed_url(&state) {
         let policy = state.auth();
         let secret = policy.secret.as_deref().unwrap_or(FALLBACK_SECRET);
-        match urls::validate(&query, uri.path(), secret, auth::now_secs()) {
+        match urls::validate_with(
+            &query,
+            uri.path(),
+            secret,
+            auth::now_secs(),
+            &state.url_revocations,
+        ) {
             Ok(resolved) => namespace = resolved,
             Err(err) => return ApiError::from(err).into_response(),
         }
@@ -548,15 +586,32 @@ pub async fn download(
         .get(header::RANGE)
         .and_then(|value| value.to_str().ok());
     match range {
-        None => match read_range(storage.as_ref(), &cache_id, 0..size).await {
-            Some(bytes) => (
-                StatusCode::OK,
-                [(header::ACCEPT_RANGES, String::from("bytes"))],
-                bytes,
-            )
-                .into_response(),
-            None => ApiError::not_found().into_response(),
-        },
+        None => {
+            // Only a full-body read can be checked against the entry's whole
+            // digest; ranged reads are covered by the offline `verify` scrub.
+            let expected = if state.cache_limits().verify_digest_on_read {
+                storage.entry_digest(&cache_id).await.ok().flatten()
+            } else {
+                None
+            };
+            match read_range(storage.as_ref(), &cache_id, 0..size).await {
+                Some(bytes)
+                    if expected
+                        .as_deref()
+                        .is_some_and(|digest| !digest_matches(&bytes, digest)) =>
+                {
+                    tracing::error!(key = %cache_id, "read-time digest mismatch; refusing bytes");
+                    ApiError::Internal.into_response()
+                }
+                Some(bytes) => (
+                    StatusCode::OK,
+                    [(header::ACCEPT_RANGES, String::from("bytes"))],
+                    bytes,
+                )
+                    .into_response(),
+                None => ApiError::not_found().into_response(),
+            }
+        }
         Some(raw) => {
             let Some((start, end)) = parse_range(raw, size) else {
                 return range_not_satisfiable(size);
@@ -594,6 +649,12 @@ pub(crate) fn duplicate_response(key: &str) -> Response {
         })),
     )
         .into_response()
+}
+
+/// Whether `bytes` still match the digest recorded when the entry was
+/// published. Non-secret comparison, so a plain equality check is enough.
+pub(crate) fn digest_matches(bytes: &[u8], stored: &str) -> bool {
+    crate::storage::digest::hex16(blake3::hash(bytes).as_bytes()) == stored
 }
 
 /// Read a finalized entry's `range` into memory (test/skeleton-scale payloads).
@@ -757,6 +818,35 @@ pub(crate) fn generate_cache_id(key: &str, version: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic fuzz: a hand-written range parser must never panic and
+    /// any accepted range must stay inside the entry's bounds.
+    #[test]
+    fn range_parsers_never_panic_and_accepted_ranges_stay_in_bounds() {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        const CHARS: &[u8] = b"bytes=0123456789-, */abc";
+        for _ in 0..1000 {
+            let len = (next() as usize) % 40;
+            let raw: String = (0..len)
+                .map(|_| CHARS[(next() as usize) % CHARS.len()] as char)
+                .collect();
+            let size = next() % 2048;
+            if let Some((start, end)) = parse_range(&raw, size) {
+                assert!(start <= end, "inverted accepted range {raw:?}");
+                assert!(end < size, "out-of-bounds accepted range {raw:?}");
+            }
+            let header = axum::http::HeaderValue::from_str(&raw).ok();
+            if let Some(range) = parse_content_range(header.as_ref()) {
+                assert!(range.start <= range.end, "inverted chunk range {raw:?}");
+            }
+        }
+    }
 
     #[test]
     fn parse_range_handles_bounded_open_and_suffix_forms() {
