@@ -264,6 +264,11 @@ on:
         description: "Git tag to publish (e.g. v1.0.0). Empty = v<version>."
         required: false
         type: string
+      winget_submit:
+        description: "Submit the portable-zip manifests to winget-pkgs with Komac."
+        required: false
+        type: boolean
+        default: false
 
 # NOTE (Forgejo): a `permissions:` key is NOT supported - the instance logs
 # "Job ... has a permissions field, which is not supported in Forgejo and will
@@ -879,9 +884,129 @@ jobs:
           path: dist/SHA256SUMS
           if-no-files-found: error
 
+  package:
+    name: build installable packages
+    needs: [build, checksums, version]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: https://hangar.nixthedev.ru/actions/checkout@v4
+
+      - name: Install package tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm zip
+          # WiX is a .NET tool; install it for the MSI step below.
+          dotnet tool install --global wix --version 5.*
+
+      - name: Download binaries + SHA256SUMS
+        uses: https://hangar.nixthedev.ru/forgejo/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Build deb/rpm/apk/zip/manifests
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: bash scripts/package/package.sh "$VERSION"
+
+      - name: Build MSI installers
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $bin = Join-Path (Get-Location) 'dist'
+          $out = Join-Path $bin 'packages'
+          & ./scripts/package/msi.ps1 -Version $env:VERSION -Dist $bin -Out $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Reseal package checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/packages
+          rm -f PACKAGES_SHA256SUMS
+          {
+            sha256sum *.deb *.rpm *.apk *.zip *.json *.ps1 *.msi 2>/dev/null || true
+            find winget -type f -name '*.yaml' -print0 | sort -z | xargs -0 -r sha256sum
+          } > PACKAGES_SHA256SUMS
+          cat PACKAGES_SHA256SUMS
+
+      - name: Upload package artifacts
+        uses: https://hangar.nixthedev.ru/forgejo/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/packages/*
+          if-no-files-found: error
+
+  winget:
+    name: submit winget packages
+    needs: [release, version]
+    if: needs.version.outputs.publish == 'true' && github.event.inputs.winget_submit == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cache Komac
+        id: komac-cache
+        uses: https://hangar.nixthedev.ru/actions/cache@v6
+        with:
+          path: ~/.local/bin/komac
+          key: komac-2.17.2-${{ runner.arch }}
+
+      - name: Install Komac
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.komac-cache.outputs.cache-hit }}" != "true" ]]; then
+            version="2.17.2"
+            archive="komac-${version}-x86_64-unknown-linux-gnu.tar.gz"
+            curl -fsSL -o "$archive" \
+              "https://github.com/russellbanks/Komac/releases/download/v${version}/${archive}"
+            tar -xzf "$archive" komac
+            mkdir -p ~/.local/bin
+            install -m 0755 komac ~/.local/bin/komac
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          komac --version
+
+      - name: Download package artifacts
+        uses: https://hangar.nixthedev.ru/forgejo/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+
+      - name: Submit or update winget packages
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.WINGET_GH_PAT }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GITHUB_TOKEN}" ]]; then
+            echo "::error::WINGET_GH_PAT is not set"
+            exit 1
+          fi
+          base="https://github.com/NiXTheDev/cachette/releases/download/v${VERSION}"
+          for spec in \
+            "NiXTheDev.cachette:cachette-${VERSION}-windows-msvc-portable.zip" \
+            "NiXTheDev.cachette.gnu:cachette-${VERSION}-windows-gnu-portable.zip"; do
+            ident="${spec%%:*}"
+            zip="${spec#*:}"
+            url="${base}/${zip}"
+            if komac list "$ident" >/dev/null 2>&1; then
+              komac update "$ident" --version "$VERSION" --urls "$url" --submit
+            else
+              komac new "$ident" --version "$VERSION" --urls "$url" --submit
+            fi
+          done
+
   release:
     name: publish release
-    needs: [build, checksums, version]
+    needs: [build, checksums, package, version]
     if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-latest
     # Release publish needs `contents: write` - granted via Authorized Integrations.
